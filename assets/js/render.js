@@ -224,122 +224,198 @@ function bubbleBox(type, textW, blockH, size) {
 }
 
 /**
- * 在格子内排布气泡：先放旁白，再放对白；挤不下就缩字号重试。
+ * 在格子内排布气泡。
+ * 硬规则：气泡（含它长出来的尾巴根部）绝不许压住任何一张脸；宁可缩小字号、
+ * 宁可让气泡压过格线飘到页边，也不许糊脸。
  */
-function planBubbles(ctx, cell, entries, { baseFont = 24, map = null, blocked = [] } = {}) {
-  const inner = {
-    x: cell.x + cell.w * 0.045,
-    y: cell.y + cell.h * 0.045,
-    w: cell.w * 0.91,
-    h: cell.h * 0.91,
-  };
+function planBubbles(ctx, cell, entries, { baseFont = 24, map = null, blocked = [], limit = 3 } = {}) {
+  const pad = Math.max(8, Math.min(cell.w, cell.h) * 0.055);
+  const inner = { x: cell.x + pad, y: cell.y + pad, w: cell.w - pad * 2, h: cell.h - pad * 2 };
+  const area = { x: inner.x, y: inner.y, w: inner.w, h: inner.h };
   const occupied = [];
   const out = [];
-  // 小格配小字：字号跟着格子走，别让气泡把格塞满
-  const fb = Math.max(13, Math.min(baseFont, cell.w * 0.062, cell.h * 0.055));
+  const fb = Math.max(12, Math.min(baseFont, cell.w * 0.07, cell.h * 0.062));
 
-  const overlapArea = (a, b) => {
+  const inter = (a, b) => {
     const x = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
     const y = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
     return x * y;
   };
-  const contains = (box, pt, pad = 0) =>
-    pt.x > box.x - pad && pt.x < box.x + box.w + pad &&
-    pt.y > box.y - pad && pt.y < box.y + box.h + pad;
+  // 线段是否穿过某个矩形（尾巴不许从脸上划过去）
+  const segHits = (p0, p1, r) => {
+    for (let i = 1; i < 12; i++) {
+      const t = i / 12;
+      const x = p0.x + (p1.x - p0.x) * t, y = p0.y + (p1.y - p0.y) * t;
+      if (x > r.x && x < r.x + r.w && y > r.y && y < r.y + r.h) return true;
+    }
+    return false;
+  };
 
-  // 旁白先占位，对白后放（对白要贴着说话人，位置更挑）
+  // 说话人优先占好位置，旁白最后补空
   const ordered = [...entries]
-    .sort((a, b) => (a.type === 'narration' ? 0 : 1) - (b.type === 'narration' ? 0 : 1))
-    .slice(0, 4);
+    .sort((a, b) => (a.type === 'narration' ? 1 : 0) - (b.type === 'narration' ? 1 : 0))
+    .slice(0, limit);
 
   ordered.forEach((e) => {
     const type = e.type || 'speech';
     const isNarr = type === 'narration';
     const side = (e.side === 'L' || e.side === 'R') ? e.side : '';
-    // 说话人的脸：优先用看图定位到的真实坐标，没有就按站位估
     const anchor = e.anchor
       || (side === 'L' ? { x: cell.x + cell.w * 0.28, y: cell.y + cell.h * 0.3 }
         : side === 'R' ? { x: cell.x + cell.w * 0.72, y: cell.y + cell.h * 0.3 }
           : side === 'C' ? { x: cell.x + cell.w * 0.5, y: cell.y + cell.h * 0.3 } : null);
-    const halfW = inner.w * 0.5;
-    const onLeft = anchor ? anchor.x < cell.x + cell.w * 0.5 : side === 'L';
-    const zone = anchor
-      ? (onLeft ? { x: inner.x, w: halfW } : { x: inner.x + inner.w - halfW, w: halfW })
-      : (side === 'L' ? { x: inner.x, w: halfW }
-        : side === 'R' ? { x: inner.x + inner.w - halfW, w: halfW } : { x: inner.x, w: inner.w });
 
-    let best = null;
+    let pick = null;
     let fallback = null;
 
-    for (const scale of [1, 0.92, 0.84, 0.76, 0.66]) {
+    for (const gate of [0.5, 0.72, 9]) {
+    for (const scale of [1, 0.93, 0.86, 0.78, 0.7, 0.62, 0.55]) {
       const fs = Math.max(10, fb * scale);
-      const maxTextW = Math.min(zone.w * (isNarr ? 0.92 : 0.84), inner.w * (isNarr ? 0.92 : 0.54), inner.w - fs * 1.6);
+      const maxTextW = Math.min(area.w * (isNarr ? 0.62 : 0.54), area.w - fs * 2.0);
       const fit = fitText(ctx, e.text, maxTextW, fs, 4);
       const size = fit.size;
       const lines = fit.lines;
       const { textW, blockH } = measureLines(ctx, lines, size);
       const box0 = bubbleBox(type, textW, blockH, size);
-      const bw = Math.max(box0.bw, size * 2.1);
+      const bw = Math.max(box0.bw, size * 2.0);
       const bh = box0.bh;
+      if (bw > area.w * 0.96 || bh > area.h * 0.94) continue;
 
+      // 候选落点：3×3 粗网格 + 7×7 细网格 + 贴着说话人的几个位置
       const cands = [];
-      const add = (cx, cy) => cands.push({
-        cx: clampN(cx, inner.x + bw / 2, inner.x + inner.w - bw / 2),
-        cy: clampN(cy, inner.y + bh / 2, inner.y + inner.h - bh / 2),
-      });
-      // 通用落点：四角 + 上下中
-      add(inner.x + bw / 2, inner.y + bh / 2);
-      add(inner.x + inner.w - bw / 2, inner.y + bh / 2);
-      add(inner.x + bw / 2, inner.y + inner.h - bh / 2);
-      add(inner.x + inner.w - bw / 2, inner.y + inner.h - bh / 2);
-      add(inner.x + inner.w / 2, inner.y + bh / 2);
-      add(inner.x + inner.w / 2, inner.y + inner.h - bh / 2);
-      if (anchor) {
-        // 贴着说话人：头顶上方 / 下巴下方 / 左右肩侧——短尾巴，最像漫画
-        add(anchor.x, anchor.y - bh / 2 - size * 1.1);
-        add(anchor.x, anchor.y + bh / 2 + size * 1.6);
-        add(anchor.x - bw / 2 - size * 0.7, anchor.y - bh * 0.1);
-        add(anchor.x + bw / 2 + size * 0.7, anchor.y - bh * 0.1);
+      const push = (cx, cy) => {
+        // 贴着人放的候选：横向被格边挡住就往里推，而不是整条作废（否则人头靠边时气泡全被否掉）
+        const x0 = area.x + bw / 2, x1 = area.x + area.w - bw / 2;
+        const y0 = area.y + bh / 2, y1 = area.y + area.h - bh / 2;
+        if (x1 < x0 || y1 < y0) return;
+        const px = clampN(cx, x0, x1), py = clampN(cy, y0, y1);
+        cands.push({ cx: px, cy: py, box: { x: px - bw / 2, y: py - bh / 2, w: bw, h: bh } });
+      };
+      const gxN = 7, gyN = 7;
+      for (let iy = 0; iy < gyN; iy++) {
+        for (let ix = 0; ix < gxN; ix++) {
+          push(area.x + bw / 2 + (area.w - bw) * (ix / (gxN - 1)),
+            area.y + bh / 2 + (area.h - bh) * (iy / (gyN - 1)));
+        }
+      }
+      if (anchor && !isNarr) {
+        // 围着说话人的头放一圈：头顶 / 斜上 / 左右肩侧。气泡永远挨着人，尾巴才短
+        const hx = Math.min(cell.w * 0.14, area.w * 0.22);
+        const hy = Math.min(cell.h * 0.13, area.h * 0.2);
+        const rings = [
+          [0, -(hy + bh / 2 + size * 0.35)],                       // 正上方
+          [-hx * 1.1 - bw * 0.34, -(hy * 0.55 + bh * 0.34)],       // 左上
+          [hx * 1.1 + bw * 0.34, -(hy * 0.55 + bh * 0.34)],        // 右上
+          [-hx * 1.2 - bw * 0.52, bh * 0.1],                       // 左肩
+          [hx * 1.2 + bw * 0.52, bh * 0.1],                        // 右肩
+          [-hx - bw * 0.4, hy * 1.15 + bh * 0.5],                  // 左下
+          [hx + bw * 0.4, hy * 1.15 + bh * 0.5],                   // 右下
+        ];
+        for (const [ox, oy] of rings) push(anchor.x + ox, anchor.y + oy);
       }
 
-      let pick = null;
-      cands.forEach((c) => {
-        const box = { x: c.cx - bw / 2, y: c.cy - bh / 2, w: bw, h: bh };
-        let overlap = 0;
-        for (const o of occupied) overlap += overlapArea(box, o);
-        let score = (overlap / (bw * bh)) * 130;
-
-        // 压到任何一张脸都是硬伤，重罚
+      let best = null;
+      for (const c of cands) {
+        const box = c.box;
+        // ① 压脸 = 直接判死（留 12% 的容差给下巴/头发边缘）
+        let faceHit = 0, worstFace = null;
         for (const f of blocked) {
-          const fa = overlapArea(box, f);
-          if (fa > 0) score += (fa / (bw * bh)) * 420 + 30;
+          const fa = inter(box, f);
+          if (fa > box.w * box.h * 0.004) { faceHit += fa; worstFace = f; }
         }
-        // 负空间：越安静的地方越好放字
-        score += areaBusy(map, box, cell) * 120;
-
-        if (anchor) {
-          if (contains(box, anchor, size * 0.45)) score += 55;          // 别糊住说话人的脸
-          score += (Math.abs(c.cx - anchor.x) / inner.w) * 26;          // 贴着说话人那一侧
-          score += (Math.abs(c.cy - anchor.y) / inner.h) * 16;          // 也别甩到页面另一端
-        } else {
-          score += (c.cy - inner.y) / inner.h * 3;
+        if (faceHit > 0) continue;
+        // ② 别叠在已经放好的气泡上
+        let occ = 0;
+        for (const o of occupied) occ += inter(box, o);
+        if (occ > bw * bh * 0.06) continue;
+        // ③ 尾巴不许从别人脸上划过去
+        let tailHit = 0;
+        if (anchor && !isNarr) {
+          const edge = {
+            x: c.cx + Math.sign(anchor.x - c.cx) * bw * 0.42,
+            y: c.cy + Math.sign(anchor.y - c.cy) * bh * 0.42,
+          };
+          for (const f of blocked) if (segHits(edge, anchor, f)) tailHit += 1;
         }
-        if (!pick || score < pick.score) pick = { ...c, box, score, overlap };
-      });
-      if (!pick) continue;
 
-      const cand = { ...pick, size, lines, bw, bh, anchor };
-      if (!fallback) fallback = cand;
-      if (box0.bw > inner.w * 0.94 || box0.bh > inner.h * 0.9) continue;
-      if (!best || cand.score < best.score) best = cand;
-      if (cand.score < 20) break;                                        // 已经够干净就不必再缩
+        const busy = areaBusy(map, box, cell);
+        if (busy > gate) continue;                                  // 硬门槛：不往"热闹"的地方压字
+        let score = busy * 230
+          + (occ / (bw * bh)) * 170
+          + tailHit * 34;
+        // 别贴着画框：气泡压线会显得廉价
+        if (box.y < area.y + 5) score += 20;
+        if (box.x < area.x + 5 || box.x + box.w > area.x + area.w - 5) score += 9;
+        if (box.y + box.h > area.y + area.h - 5) score += 9;
+        if (anchor && !isNarr) {
+          const dx = Math.abs(c.cx - anchor.x) / Math.max(1, area.w);
+          score += dx * 26 + (c.cy < anchor.y ? 0 : 12);
+          const gap = (anchor.y - bh * 0.1 - (c.cy + bh / 2));        // 气泡底边到说话人头部的空隙
+          if (gap < 0) score += 40;                                   // 压到眼睛高度，重罚
+          else if (gap < size * 0.35) score += 10;                    // 贴太近会糊住额头
+          else if (gap > area.h * 0.3) score += (gap / area.h - 0.3) * 60;  // 气泡被顶到画框上边，离头太远了
+          const far = Math.hypot(c.cx - anchor.x, c.cy - anchor.y) / Math.max(1, area.h);
+          if (far > 0.3) score += (far - 0.3) * 260;                   // 离人越远，尾巴越长越难看
+        }
+        if (!best || score < best.score) best = { ...c, score };
+      }
+
+      if (best) {
+        const cand = { ...best, size, lines, bw, bh, anchor, type, cell };
+        if (!fallback) fallback = cand;
+        if (!pick || best.score < pick.score) pick = cand;
+        if (best.score < 26) break;                                // 已经够干净
+      }
+    }
+    if (pick) break;                                               // 当前安静度门槛已经找到落点
     }
 
-    const pick = best || fallback;
-    if (!pick) return;
+    // 兜底：实在没地方，就把气泡顶到这一格最靠上的那张脸的上方（允许越过格线）
+    if (!pick) {
+      const fs = Math.max(10, fb * 0.62);
+      const maxTextW = Math.min(area.w * 0.86, area.w - fs * 2);
+      const fit = fitText(ctx, e.text, maxTextW, fs, 4);
+      const { textW, blockH } = measureLines(ctx, fit.lines, fit.size);
+      const box0 = bubbleBox(type, textW, blockH, fit.size);
+      const bw = Math.max(box0.bw, fit.size * 2), bh = box0.bh;
+      const headTop = blocked.length ? Math.min(...blocked.map(f => f.y)) : cell.y + cell.h * 0.12;
+      const cx = clampN(anchor ? anchor.x : cell.x + cell.w / 2, cell.x + bw / 2, cell.x + cell.w - bw / 2);
+      const cy = Math.min(headTop - bh / 2 - fit.size * 0.55, cell.y + cell.h - bh / 2);
+      let fy = cy;
+      let fbox = { x: cx - bw / 2, y: fy - bh / 2, w: bw, h: bh };
+      // 兜底也要避脸：真没地方就把气泡整个挪到这一格最上面那张脸的上方（可以越出格线）
+      let guard = 0;
+      while (blocked.some(f => inter(fbox, f) > 0) && guard++ < 6) {
+        fy -= bh * 0.35;
+        fbox = { x: cx - bw / 2, y: fy - bh / 2, w: bw, h: bh };
+      }
+      pick = {
+        cx, cy: fy, box: fbox,
+        size: fit.size, lines: fit.lines, bw, bh, anchor, type, cell,
+      };
+    }
+
+    // 气泡紧贴人头时把尾巴做出来：沿"人→气泡"方向再推开一点，尾巴才有长度和方向
+    if (!isNarr && pick.anchor) {
+      const dx = pick.cx - pick.anchor.x, dy = pick.cy - pick.anchor.y;
+      const d = Math.hypot(dx, dy) || 1;
+      // 让"气泡边缘"离嘴约一个字高，尾巴才是一根短而明确的指针，而不是一截断掉的尖刺
+      const need = Math.max(pick.bw, pick.bh) * 0.15 + pick.size * 1.5;
+      if (d < need) {
+        const k = (need - d) / d;
+        const nx = pick.cx + dx * k, ny = pick.cy + dy * k;
+        const cx2 = clampN(nx, area.x + pick.bw / 2, area.x + area.w - pick.bw / 2);
+        const cy2 = clampN(ny, area.y + pick.bh / 2, area.y + area.h - pick.bh / 2);
+        const nb = { x: cx2 - pick.bw / 2, y: cy2 - pick.bh / 2, w: pick.bw, h: pick.bh };
+        // 推开之后绝不能压到脸：宁可不推
+        if (!blocked.some(f => inter(nb, f) > 0)) {
+          pick.cx = cx2; pick.cy = cy2; pick.box = nb;
+        }
+      }
+    }
     occupied.push(pick.box);
     out.push({
-      ...e, type, size: pick.size, lines: pick.lines,
+      ...e, type: pick.type, size: pick.size, lines: pick.lines,
       bw: pick.bw, bh: pick.bh, cx: pick.cx, cy: pick.cy, box: pick.box, cell,
       tail: isNarr || e.offscreen ? null : pick.anchor,
     });
@@ -418,14 +494,21 @@ function drawBubble(ctx, b, { ink = '#241f1a', fill = '#fffdf6', inkW = 3, rng }
     cloudPath(ctx, cx, cy, rx * .94, ry * .94, rng);
     ctx.fill();
     ctx.stroke();
-    // 小气泡串
+    // 思考气泡的"小圆点串"：沿着指向说话人的方向排，离得近就不画，免得变成一颗孤零零的白点
     if (b.tail) {
-      const dir = cy > b.cell.y + b.cell.h / 2 ? -1 : 1;
-      for (let i = 1; i <= 2; i++) {
-        const r = (rx * 0.16) / i + 2;
-        const px = cx + rx * 0.15 * i * (i % 2 ? -1 : 1) * -1;
-        const py = cy + dir * (ry + i * (rx * 0.17));
-        ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      const ang = Math.atan2(b.tail.y - cy, b.tail.x - cx);
+      const dist = Math.hypot(b.tail.x - cx, b.tail.y - cy);
+      const reach = Math.max(rx, ry);
+      if (dist > reach * 1.35) {
+        const n = 2;
+        for (let i = 1; i <= n; i++) {
+          const t = i / n;
+          const r = Math.min(rx * 0.2, size * 0.3) * (1.15 - t * 0.45);
+          const px = cx + Math.cos(ang) * (reach * 0.94 + (dist - reach * 0.94) * t * 0.7);
+          const py = cy + Math.sin(ang) * (reach * 0.94 + (dist - reach * 0.94) * t * 0.7);
+          if (r < 2.2) continue;
+          ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        }
       }
     }
   } else if (type === 'shout') {
@@ -433,12 +516,12 @@ function drawBubble(ctx, b, { ink = '#241f1a', fill = '#fffdf6', inkW = 3, rng }
     ctx.fill();
     ctx.stroke();
   } else {
-    if (b.tail) {
+    const tdist = b.tail ? Math.hypot(b.tail.x - cx, b.tail.y - cy) : 0;
+    if (b.tail && tdist > Math.max(rx, ry) * 1.05) {
       // 尾巴和气泡是一整块：从气泡开口直接长出去，底面不留封口线
       const ang = Math.atan2(b.tail.y - cy, b.tail.x - cx);
-      const dist = Math.hypot(b.tail.x - cx, b.tail.y - cy);
-      const tipLen = clampN(dist * 0.34, size * 1.15, size * 2.1);   // 尾巴是短指针：太短会变成一坨圆点
-      bubbleTailPath(ctx, cx, cy, rx, ry, rng, ang, 0.155, tipLen);
+      const tipLen = Math.min(clampN(tdist * 0.42, size * 0.85, size * 1.25), tdist - 2);
+      bubbleTailPath(ctx, cx, cy, rx, ry, rng, ang, 0.26, tipLen);
       ctx.fill();
       ctx.stroke();
     } else {
@@ -759,6 +842,7 @@ export function renderPage({
   const MX = Math.round(W * 0.026);
   const MY = Math.round(H * 0.022);
   const IX = W - MX * 2, IY = H - MY * 2;
+  const pendingBubbles = [];
   let mainIdx = 0, mainArea = -1;
   page.cells.forEach((c, i) => {
     const a = c.w * c.h;
@@ -877,24 +961,32 @@ export function renderPage({
       };
     });
     if (entries.length) {
-      // 人脸禁区：定位到的头再放大一圈，气泡不许压上去
+      // 人脸禁区只框住"头"，不框肩膀——肩膀上面是可以放气泡的
       const blocked = Object.values(faces || {}).map(f => {
         const p2 = toCanvas(f);
         const w = rect.w * 0.26, h = rect.h * 0.3;
-        return { x: p2.x - w / 2, y: p2.y - h * 0.62, w, h };
+        return { x: p2.x - w / 2, y: p2.y - h * 0.6, w, h };
       });
-      const plan = planBubbles(ctx, rect, entries.filter(d => d.type !== 'sfx'), {
-        baseFont: bubbleFont, map: panel._map || null, blocked,
-      });
-      plan.filter(b => b.type !== 'narration').forEach(b => drawBubble(ctx, b, { inkW: inkWidth, rng }));
-      plan.filter(b => b.type === 'narration').forEach(b => drawNarration(ctx, b, { inkW: inkWidth, rng }));
-      entries.filter(d => d.type === 'sfx').forEach(e => drawSfx(ctx, e, rect, { inkW: inkWidth, rng, blocked, map: panel._map || null }));
+      // 气泡不能在本格里立刻画：相邻格后画会把溢出格线的气泡盖掉。留到最后统一画
+      pendingBubbles.push({ cell, rect, entries, blocked, panel, rng });
     }
   });
 
+  // 第二遍：所有画面画完再放字，气泡跨格线也不会被下一页盖住
+  for (const it of pendingBubbles) {
+    const { cell, rect, entries, blocked, panel, rng } = it;
+    const plan = planBubbles(ctx, rect, entries.filter(d => d.type !== 'sfx'), {
+      baseFont: bubbleFont, map: panel._map || null, blocked,
+    });
+    plan.filter(b => b.type !== 'narration').forEach(b => drawBubble(ctx, b, { inkW: inkWidth, rng }));
+    plan.filter(b => b.type === 'narration').forEach(b => drawNarration(ctx, b, { inkW: inkWidth, rng }));
+    entries.filter(d => d.type === 'sfx').forEach(e => drawSfx(ctx, e, rect, { inkW: inkWidth, rng, blocked, map: panel._map || null }));
+  }
+
   // 细节插页：叠在本页某个角上，一眼看出"这里要强调"
   const ins = INSETS[page.id];
-  if (ins && panels[ins.index]) {
+  const insDlg = ins && panels[ins.index] ? (panels[ins.index].dialogue || []).filter(d => d.text).length : 0;
+  if (ins && panels[ins.index] && !insDlg) {
     const pIns = panels[ins.index];
     const imgIns = images.get(pIns.id);
     if (imgIns && imgIns.naturalWidth) {
