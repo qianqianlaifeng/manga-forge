@@ -17,7 +17,9 @@ export function buildSystemPrompt(style, density = 'normal') {
 【输出格式】只输出一个 JSON 对象，禁止 markdown 代码块，禁止任何解释文字：
 {
   "characters": [{"name":"","identity":"","appearance":""}],
-  "panels": [{"shot":"","scene":"","axis":"","stage":[{"name":"","side":"L"}],"action":"","beat":"dialogue","importance":3,"dialogue":[{"type":"speech","speaker":"","text":"","offscreen":false}]}]
+  "scenes": [{"name":"","desc":""}],
+  "props": [{"name":"","desc":""}],
+  "panels": [{"shot":"","scene":"","sceneAsset":"","props":[],"axis":"","stage":[{"name":"","side":"L"}],"action":"","beat":"dialogue","importance":3,"dialogue":[{"type":"speech","speaker":"","text":"","offscreen":false}]}]
 }
 
 【字段规则】
@@ -27,6 +29,10 @@ export function buildSystemPrompt(style, density = 'normal') {
 - beat：这一格的情节功能，只能选 dialogue(对话/交锋) / action(动作/追逐/打斗) / scene(环境空镜/交代) / emotion(情绪/特写/静止) / turn(反转/揭示/高潮)。它决定排版时自动匹配哪种宫格。
 - importance：1~5。5=整页大格（情绪爆发/动作高潮/关键反转）；4=半页大格（重要场面）；3=常规推进；1~2=小格过渡或细节特写。
 - dialogue：0~2 条，一条一句，不要把两句塞进一个气泡。type 取 speech(对话) / thought(心声，画成云朵气泡) / shout(喊叫，画成爆炸框) / whisper(气声、耳语，画成虚线框) / narration(旁白，画成方框) / sfx(拟声，如"砰——""哗啦"，最多 4 个字)。speaker 用角色名，旁白填"旁白"，拟声填"音效"。单条 ≤30 字，口语化，可精简但不得改意。文本里不要带引号、不要带"某某说："前缀。
+- scenes：本段出现的**稳定场景**，每个场景只定义一次，名字要短（例："城西旧巷"、"灶房"、"祠堂天井"），desc 写 30~60 字的场景设定：建筑材质与年代、主要陈设、光线方向、色调与天气。同一个地点在不同段落必须复用同一个名字，不许换叫法。
+- props：本段出现的**可辨识道具**，名字要短（例："乌木盒"、"油纸伞"、"蓝布包"），desc 写 20~40 字：材质、尺寸手感、颜色、磨损或标记。只在剧情确实依赖它时输出，路人物件不要列。
+- sceneAsset：这一格发生在哪个 scene，必须逐字等于 scenes 里的某个 name。
+- props：这一格里**看得见**的道具名数组，值必须来自 props 列表；没有就给 []。
 - characters：本段出现的角色。appearance 必须是可画的固定特征，按这个顺序写死、一格都不许改：①性别+年龄段（例：六十多岁的男性老人）②发型发色（用短 tag，如 黑长直 / 银白短发 / 高马尾）③瞳色 ④体型 ⑤服装（写清颜色与版型）⑥一个辨识标记（痣 / 疤 / 固定发饰 / 眼镜 / 拐杖这类一眼能认出的东西）。这些是跨格保持同一张脸的锚点，不要写性格和气质，一次写死，后续绘制要靠它保持一致性；identity 写身份。
 - stage：这一格里**真正出现在画面中**的人，以及他在观众眼里的左右位置。side 只填 L / C / R（L=画面左三分之一，C=正中，R=画面右三分之一）。单人构图填一个人即可，空镜填 []。
 - axis：轴线编号。同一场戏、同一组人物、镜头没有跨过人物连线时，写同一个字符串（例："巷口·门外"）。一旦换场、换机位到对面、或新场面，换一个新的字符串。
@@ -110,6 +116,10 @@ function normalizePanel(raw, index) {
     scene: String(raw?.scene || raw?.location || '').trim().slice(0, 40),
     action: String(raw?.action || raw?.desc || raw?.description || '').trim(),
     importance: imp,
+    sceneAsset: String(raw?.sceneAsset || raw?.assetScene || '').trim().slice(0, 24),
+    props: (Array.isArray(raw?.props) ? raw.props : [])
+      .map(x => String(typeof x === 'string' ? x : x?.name || '').trim())
+      .filter(Boolean).slice(0, 3),
     beat: ['dialogue', 'action', 'scene', 'emotion', 'turn'].includes(raw?.beat) ? raw.beat : guessBeat(raw, imp),
     dialogue,
     img: '',
@@ -146,6 +156,22 @@ function mergeCharacters(list, incoming) {
   return [...map.values()];
 }
 
+function mergeAssets(list, incoming, idPrefix) {
+  const map = new Map(list.map(x => [x.name, x]));
+  (incoming || []).forEach((x) => {
+    const name = String(x?.name || '').trim();
+    if (!name) return;
+    const desc = String(x?.desc || x?.description || x?.appearance || '').trim();
+    if (map.has(name)) {
+      const cur = map.get(name);
+      if (desc && desc.length > (cur.desc || '').length) cur.desc = desc;
+    } else {
+      map.set(name, { id: uid(idPrefix), name, desc });
+    }
+  });
+  return [...map.values()];
+}
+
 /**
  * 整篇拆分镜
  * @returns {Promise<{characters:Array, panels:Array}>}
@@ -155,6 +181,8 @@ export async function splitStoryboard({ cfg, text, style, density = 'normal', ch
   const chunks = chunkText(text, D.chars);
   const system = buildSystemPrompt(style, density);
   let chars = characters.slice();
+  let sceneAssets = [];
+  let propAssets = [];
   let panels = [];
   let prevTail = '';
 
@@ -179,13 +207,15 @@ export async function splitStoryboard({ cfg, text, style, density = 'normal', ch
       throw new Error(`第 ${i + 1} 段没有拿到分镜（模型返回结构不对）`);
     }
     chars = mergeCharacters(chars, gotChars);
+    sceneAssets = mergeAssets(sceneAssets, obj.scenes || obj.locations || [], 'sc');
+    propAssets = mergeAssets(propAssets, obj.props || obj.items || [], 'pr');
     gotPanels.forEach(p => panels.push(normalizePanel(p, panels.length + 1)));
     prevTail = chunks[i].slice(-60);
   }
 
   panels = panels.map((p, i) => ({ ...p, index: i + 1 }));
   applyAxis(panels);
-  return { characters: chars, panels };
+  return { characters: chars, scenes: sceneAssets, props: propAssets, panels };
 }
 
 /**
@@ -348,7 +378,26 @@ export function demoStoryboard({ text, density = 'normal' }) {
   });
 
   applyAxis(panels);
-  return { characters: charList, panels };
+
+  // 演示也要把资产拆出来，界面上才看得出三本册子怎么用
+  const SCENE_MAP = [
+    [/巷|街|路|门口|门外/, '窄巷街口', '青灰石墙、斑驳木门与湿冷石板地，侧逆光从巷口压进来，冷调，纵深清楚'],
+    [/屋|房|堂|厅|桌|灶|室内/, '屋内堂前', '木构梁柱与旧窗棂，方桌条凳粗陶碗，光从单侧窗进来，暗部沉稳'],
+    [/城|楼|墙|塔|门楼/, '城门楼', '夯土城墙与木构门楼，风把旗子吹得猎猎作响，远天低垂'],
+    [/雨|夜|雪|雾/, '雨夜檐下', '雨幕与檐下滴水，远处灯火虚化，冷蓝与暖黄对比，空气潮湿'],
+  ];
+  const pickScene = (txt) => (SCENE_MAP.find(([re]) => re.test(txt)) || [])[1] || '未标注场景';
+  const sceneDescOf = (name) => (SCENE_MAP.find(([, n]) => n === name) || [])[2] || '环境与天气延续，光线统一';
+  const scenes = [...new Set(panels.map(p => pickScene(`${p.scene} ${p.action}`)))].slice(0, 5)
+    .map(n => ({ id: uid('sc'), name: n, desc: `${n}：${sceneDescOf(n)}` }));
+  const propHits = [...new Set((text.match(/油纸伞|乌木盒|铁盒|铜锁|灯笼|布包|木盒|旧信|玉佩/g) || []))].slice(0, 4);
+  const props = propHits.map(n => ({ id: uid('pr'), name: n, desc: `${n}：旧物，边角有磨损，颜色沉稳，质感清楚` }));
+  panels.forEach((p) => {
+    p.sceneAsset = pickScene(`${p.scene} ${p.action}`);
+    const hay = `${p.action || ''}${(p.dialogue || []).map(d => d.text).join('')}`;
+    p.props = props.filter(x => hay.includes(x.name)).map(x => x.name);
+  });
+  return { characters: charList, scenes, props, panels };
 }
 
 /* ---------------- 分镜表导出 ---------------- */

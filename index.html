@@ -7,7 +7,7 @@
 <meta name="description" content="把小说或剧本丢进来，自动拆分镜、按情节匹配宫格、逐格出画、排版成页，并随时打开资产库查看已生成的原图。支持任意 OpenAI 兼容接口与自定义模型密钥，密钥只存在本机。" />
 <meta name="theme-color" content="#f4ede0" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23fffdf7'/%3E%3Cg fill='none' stroke='%2326201a' stroke-width='2.8'%3E%3Crect x='9' y='9' width='21' height='19' rx='3'/%3E%3Crect x='34' y='9' width='21' height='13' rx='3'/%3E%3Crect x='34' y='26' width='21' height='12' rx='3'/%3E%3Crect x='9' y='32' width='46' height='23' rx='3'/%3E%3C/g%3E%3Ccircle cx='19.5' cy='18.5' r='5.4' fill='%23d9a441'/%3E%3C/svg%3E" />
-<link rel="stylesheet" href="assets/css/style.css?v=20261201i" />
+<link rel="stylesheet" href="assets/css/style.css?v=20261201j" />
 </head>
 <body>
 
@@ -75,7 +75,8 @@
   </nav>
 
   <div class="top-actions">
-    <button class="btn btn-ghost" id="btnLibrary" title="查看已生成的全部画面">◫ 资产库<span class="badge" id="libBadge">0</span></button>
+    <button class="btn btn-ghost" id="btnAssets" title="人物 / 场景 / 道具设定与参考图">▣ 资产库<span class="badge" id="assetBadge">0</span></button>
+    <button class="btn btn-ghost" id="btnLibrary" title="查看已生成的全部画面">◫ 画面库<span class="badge" id="libBadge">0</span></button>
     <button class="btn btn-ghost" id="btnGuide" title="三十秒看懂怎么用">？怎么用</button>
     <button class="btn btn-ghost" id="btnSettings" title="接口与密钥设置">⚙ 接口</button>
   </div>
@@ -335,7 +336,8 @@
     <div class="guide-tips">
       <p><b>画风</b>：14 种，点图就看得到真实效果，不是色块示意。</p>
       <p><b>宫格</b>：按「对话 / 动作 / 环境 / 情绪 / 转折」自动匹配，转折自动给大格。</p>
-      <p><b>资产库</b>：所有出过的原图都在右上角，能筛、能放大、能整包导出。</p>
+      <p><b>资产库</b>（▣）：人物 / 场景 / 道具三本设定册。可以自动拆、可以自己上传参考图，出图时会把它们拼成一张参考图喂给模型，这是保证同一张脸、同一个道具的关键。</p>
+      <p><b>画面库</b>（◫）：所有出过的原图都在右上角，能筛、能放大、能整包导出。</p>
       <p><b>密钥</b>：只存你自己的浏览器，换设备要重新填，别人打开看不到。</p>
     </div>
     <div class="cta-row end">
@@ -344,7 +346,28 @@
   </div>
 </div>
 
-<!-- ================= 资产库 ================= -->
+
+<!-- ================= 资产库（人物 / 场景 / 道具） ================= -->
+<div class="library assetlib" id="assetLib" hidden>
+  <div class="lib-head">
+    <div class="lib-title">
+      <h2>资产库 <em>ASSET SHEET</em></h2>
+      <p>拆镜时自动从原文里抽出人物、场景、道具；每一项都能「生成」设定图，也能「上传」你自己的参考图。出画时按分镜把这一格用到的资产拼成参考图，脸和道具就不会每格换一个。</p>
+    </div>
+    <div class="lib-stats" id="assetStats"></div>
+    <div class="lib-actions">
+      <button class="btn btn-small" id="btnAssetGenAll">✦ 全部补齐</button>
+      <button class="btn btn-small btn-ghost" id="btnAssetClose">✕ 收起</button>
+    </div>
+  </div>
+  <div id="assetBody"></div>
+  <div class="lib-empty" id="assetEmpty" hidden>
+    <p>还没有资产。<br />先在第 1 步拆完分镜，人物 / 场景 / 道具会自动抽出来。</p>
+  </div>
+</div>
+<input type="file" id="assetFile" accept="image/*" hidden />
+
+<!-- ================= 画面库 ================= -->
 <div class="library" id="library" hidden>
   <div class="lib-head">
     <div class="lib-title">
@@ -505,6 +528,6 @@
 
 <div class="toasts" id="toasts"></div>
 
-<script type="module" src="assets/js/app.js?v=20261201i"></script>
+<script type="module" src="assets/js/app.js?v=20261201j"></script>
 </body>
 </html>

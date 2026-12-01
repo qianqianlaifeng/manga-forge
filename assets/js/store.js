@@ -30,7 +30,7 @@ async function tx(mode, fn) {
     const st = t.objectStore(STORE);
     let out;
     try { out = fn(st); } catch (e) { reject(e); return; }
-    t.oncomplete = () => resolve(out?.result ?? out);
+    t.oncomplete = () => resolve(out && typeof out === 'object' && 'result' in out ? out.result : out);
     t.onerror = () => reject(t.error);
     t.onabort = () => reject(t.error);
   });

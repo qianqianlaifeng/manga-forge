@@ -862,3 +862,49 @@ body.no-motion * { animation-duration: .001ms !important; transition-duration: .
 /* 角色卡上的定妆照缩略图 */
 .cref { width: 34px; height: 34px; object-fit: cover; border-radius: 6px; border: 1px solid rgba(36,31,26,.18); vertical-align: middle; margin-left: 6px; }
 .cref-off { font-size: 10.5px; color: #9a8a72; border: 1px dashed rgba(154,138,114,.6); border-radius: 5px; padding: 1px 6px; margin-left: 6px; }
+
+/* ================= 资产库（人物 / 场景 / 道具） ================= */
+.assetlib .lib-head { gap: 18px; }
+.asset-sec { margin: 18px 0 6px; }
+.asset-sec > h3 {
+  display: flex; align-items: center; gap: 10px;
+  font-size: 1rem; letter-spacing: .04em; color: var(--ink);
+  margin: 0 0 10px;
+}
+.asset-sec > h3 small { font-weight: 400; color: var(--ink-3); letter-spacing: 0; }
+.asset-sec > h3::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, rgba(38,32,27,.14), transparent); }
+.asset-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 12px;
+}
+.asset-card {
+  background: var(--card); border: 1px solid rgba(38,32,27,.1); border-radius: 14px;
+  padding: 9px; display: flex; flex-direction: column; gap: 7px;
+  box-shadow: 0 1px 0 rgba(255,255,255,.7) inset, 0 6px 16px -12px rgba(38,32,27,.5);
+  transition: transform .18s ease, box-shadow .18s ease;
+}
+.asset-card:hover { transform: translateY(-2px); box-shadow: 0 12px 24px -16px rgba(38,32,27,.55); }
+.asset-thumb {
+  position: relative; aspect-ratio: 4 / 3; border-radius: 10px; overflow: hidden;
+  background: repeating-linear-gradient(45deg, #f1e7d6 0 6px, #ece0cc 6px 12px);
+  display: flex; align-items: center; justify-content: center;
+}
+.asset-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.asset-thumb .ph { font-size: .74rem; color: var(--ink-3); letter-spacing: .08em; }
+.asset-thumb .tagline {
+  position: absolute; left: 6px; top: 6px; font-size: .66rem; letter-spacing: .06em;
+  background: rgba(255,253,246,.88); border-radius: 999px; padding: 2px 7px; color: var(--ink-2);
+}
+.asset-name {
+  border: none; background: transparent; font: inherit; font-weight: 600; color: var(--ink);
+  padding: 0 2px; width: 100%;
+}
+.asset-name:focus { outline: 1px dashed rgba(38,32,27,.3); border-radius: 4px; }
+.asset-desc {
+  border: 1px solid rgba(38,32,27,.1); border-radius: 8px; background: rgba(255,255,255,.55);
+  font: inherit; font-size: .76rem; line-height: 1.5; color: var(--ink-2);
+  padding: 6px 7px; min-height: 76px; resize: vertical;
+}
+.asset-acts { display: flex; gap: 5px; }
+.asset-acts .btn { flex: 1; padding: 4px 6px; font-size: .72rem; }
+.asset-sec-add { margin-left: auto; }
+.asset-hint { font-size: .74rem; color: var(--ink-3); margin: 6px 0 0; line-height: 1.6; }

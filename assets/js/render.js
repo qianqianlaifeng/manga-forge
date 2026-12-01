@@ -685,6 +685,19 @@ function speedLines(ctx, rect, { count = 24, alpha = 0.3, rng, dir = 1 } = {}) {
   ctx.restore();
 }
 
+
+/** 分格路径：矩形直接画框，非矩形走 poly（斜切、切角） */
+function cellPath(ctx, cell, rect) {
+  ctx.beginPath();
+  if (!cell.poly || !cell.poly.length) { ctx.rect(rect.x, rect.y, rect.w, rect.h); return; }
+  cell.poly.forEach(([px, py], i) => {
+    const x = rect.x + (px - cell.x) / cell.w * rect.w;
+    const y = rect.y + (py - cell.y) / cell.h * rect.h;
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.closePath();
+}
+
 /* ---------- 主渲染 ---------- */
 
 /**
@@ -751,7 +764,8 @@ export function renderPage({
     };
 
     ctx.save();
-    ctx.beginPath(); ctx.rect(rect.x, rect.y, rect.w, rect.h); ctx.clip();
+    cellPath(ctx, cell, rect);
+    ctx.clip();
 
     const img = panel ? images.get(panel.id) : null;
     // 人脸均值当裁切焦点：短格里也不许把头切掉
@@ -797,12 +811,17 @@ export function renderPage({
     ctx.strokeStyle = '#241f1a';
     ctx.lineWidth = inkWidth;
     ctx.lineJoin = 'round';
-    wobblyRect(ctx, rect.x, rect.y, rect.w, rect.h, rng, 1.1);
-    ctx.stroke();
-    ctx.globalAlpha = .45;
-    ctx.lineWidth = Math.max(1, inkWidth * 0.45);
-    wobblyRect(ctx, rect.x + 3.5, rect.y + 3.5, rect.w - 7, rect.h - 7, rng, 1.4);
-    ctx.stroke();
+    if (cell.poly) {
+      cellPath(ctx, cell, rect);
+      ctx.stroke();
+    } else {
+      wobblyRect(ctx, rect.x, rect.y, rect.w, rect.h, rng, 1.1);
+      ctx.stroke();
+      ctx.globalAlpha = .45;
+      ctx.lineWidth = Math.max(1, inkWidth * 0.45);
+      wobblyRect(ctx, rect.x + 3.5, rect.y + 3.5, rect.w - 7, rect.h - 7, rng, 1.4);
+      ctx.stroke();
+    }
     ctx.restore();
 
     if (!panel) return;

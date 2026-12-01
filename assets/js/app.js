@@ -90,7 +90,7 @@ function ensureProject() {
     state.project = {
       title: '', sourceType: 'novel', text: '', styleId: 'manga_bw',
       format: 'page', density: 'normal', lang: 'zh',
-      characters: [], panels: [], pages: [], updatedAt: Date.now(),
+      characters: [], assets: { scenes: [], props: [] }, panels: [], pages: [], updatedAt: Date.now(),
     };
   }
   return state.project;
@@ -289,6 +289,7 @@ async function doSplit(auto = false) {
     }
 
     p.characters = result.characters;
+    p.assets = { scenes: result.scenes || [], props: result.props || [] };
     p.panels = result.panels;
     p.pages = autoLayout(p.panels, { format: p.format });
     state.imgCache.clear();
@@ -315,6 +316,7 @@ async function doSplit(auto = false) {
 /* ---------------- 角色 ---------------- */
 
 function renderChars() {
+  updateAssetBadge();
   const host = $('#chars');
   const p = state.project;
   host.innerHTML = '';
@@ -511,7 +513,7 @@ const BEAT_DIRECTION = {
   turn: '剧情反转的一刻，构图要有戏剧张力，强对比光影，大面积明暗分割',
 };
 
-function buildImagePrompt(panel, aspect = 1, { charRef = false } = {}) {
+function buildImagePrompt(panel, aspect = 1, { charRef = false, assetLegend = '' } = {}) {
   const p = state.project;
   const style = styleOf(p.styleId);
   const speakers = new Set((panel.dialogue || []).map(d => d.speaker));
@@ -542,6 +544,8 @@ function buildImagePrompt(panel, aspect = 1, { charRef = false } = {}) {
     cast.length ? `【人物设定，必须与描述严格一致】${cast.join('；')}` : '',
     '【人物一致性】同一角色在其他格子出现时必须是同一张脸：发型、发色、瞳色、体型、服装、辨识标记全部照抄【人物设定】，不许重新设计、不许换装、不许换脸',
     '【构图】主体清晰，前中后景分层，光影方向统一，画面有电影分镜的呼吸感；背景必须画满到画幅四边，不留空白纸面；下方或角落留一点干净区域，方便后期放气泡',
+    assetLegend ? `【参考图】${assetLegend}` : '',
+    assetLegend ? '【构图改写，优先于参考图】参考图只用来认人和认物：景别、机位高度、人物朝向、前中后景层次、光影方向必须按【镜头】【画面】重新安排；相邻格之间构图必须有变化，禁止把参考图的构图、站位、道具位置原样搬过来；参考图如果与本格场景相似，也要换一个角度重画' : '',
     charRef ? '【参考图用法】参考图里的白底人物只用来锁长相、发型、服装，是角色设定图；背景、场景、机位、构图、动作必须完全按本格描述重新画，禁止沿用参考图的白底或背景' : '',
     '【禁止】画面内任何文字、对白气泡、边框、分格线、水印、签名；禁止左右站位对调、禁止越轴、禁止同一人出现两次、禁止多余的路人',
   ].filter(Boolean).join('\n');
@@ -616,25 +620,33 @@ async function generateOne(panelId, manual = false) {
       const aspect = spot ? cellAspect(spot.cell, spot.page.ratio) : 1;
       const size = pickSize(aspect, cfg.sizeMode);
       const style = styleOf(p.styleId);
-      // 参考图：用上一格 / 指定 URL 锁定人物与画风（接口不支持时自动退回纯文生图）
+      // 参考图优先级：手动指定 URL > 资产拼图（人物+场景+道具） > 上一格 > 单人定妆照
       let ref = '';
-      if (cfg.refMode === 'url' && cfg.refUrl) ref = cfg.refUrl.trim();
-      if (cfg.refMode === 'prev') {
-        const prev = [...p.panels].reverse().find(x => x.index < panel.index && (x.remoteUrl || x.refUrl));
-        ref = prev?.remoteUrl || prev?.refUrl || '';
-      }
-      // 人物锁定：先把这一格主角的定妆照拿出来当参考图
-      if (cfg.lockChars && !ref) {
-        const lead = (panel.stage || [])
-          .map(s => p.characters.find(c => c.name === s.name))
-          .find(Boolean);
-        if (lead) {
-          try { ref = await ensureCharRef(lead, style); } catch { ref = ''; }
+      let legend = '';
+      if (cfg.refMode === 'url' && cfg.refUrl) {
+        ref = cfg.refUrl.trim();
+      } else {
+        // 资产参考图：把这一格用到的人物/场景/道具拼成一张，喂给图生图
+        try {
+          const sheet = await buildAssetSheet(panel);
+          if (sheet.url) { ref = sheet.url; legend = sheet.legend; }
+        } catch (e) { console.warn('资产拼图失败', e.message); }
+        if (!ref && cfg.refMode === 'prev') {
+          const prev = [...p.panels].reverse().find(x => x.index < panel.index && (x.remoteUrl || x.refUrl));
+          ref = prev?.remoteUrl || prev?.refUrl || '';
+        }
+        if (!ref && cfg.lockChars) {
+          const lead = (panel.stage || [])
+            .map(s => p.characters.find(c => c.name === s.name))
+            .find(Boolean);
+          if (lead) {
+            try { ref = await ensureCharRef(lead, style); } catch { ref = ''; }
+          }
         }
       }
-      const usingCharRef = !!(cfg.lockChars && ref);
+      const usingCharRef = !!(ref && !legend);
       const res = await genImage(cfg, {
-        prompt: buildImagePrompt(panel, aspect, { charRef: usingCharRef }),
+        prompt: buildImagePrompt(panel, aspect, { charRef: usingCharRef, assetLegend: legend }),
         negative: style.negative,
         size,
         signal: state.abort?.signal,
@@ -768,7 +780,261 @@ function syncGenMeta() {
 }
 
 
-/* ---------------- 资产库 ---------------- */
+
+/* ---------------- 资产库：人物 / 场景 / 道具 ---------------- */
+
+const ASSET_KINDS = [
+  { key: 'characters', label: '人物', hint: '脸、发型、服装的锚点，一个角色一张，优先补' },
+  { key: 'scenes', label: '场景', hint: '同一个地点只留一张：建筑材质、陈设、光线方向' },
+  { key: 'props', label: '道具', hint: '剧情关键物件，材质与颜色不能每格换' },
+];
+
+function ensureAssetStore(p) {
+  if (!p) return null;
+  if (!p.assets || typeof p.assets !== 'object') p.assets = { scenes: [], props: [] };
+  if (!Array.isArray(p.assets.scenes)) p.assets.scenes = [];
+  if (!Array.isArray(p.assets.props)) p.assets.props = [];
+  if (!Array.isArray(p.characters)) p.characters = [];
+  return p;
+}
+
+function assetList(kind) {
+  const p = ensureAssetStore(state.project);
+  if (!p) return [];
+  return kind === 'characters' ? p.characters : p.assets[kind];
+}
+const assetSrc = (it) => it?.img || it?.refUrl || '';
+const assetReady = (it) => !!assetSrc(it);
+
+function updateAssetBadge() {
+  let have = 0, all = 0;
+  ASSET_KINDS.forEach(k => assetList(k.key).forEach((it) => { all++; if (assetReady(it)) have++; }));
+  const b = $('#assetBadge');
+  if (b) b.textContent = `${have}/${all}`;
+}
+
+async function hydrateAssets() {
+  const p = ensureAssetStore(state.project);
+  if (!p) return;
+  let hit = 0;
+  for (const k of ASSET_KINDS) {
+    for (const it of assetList(k.key)) {
+      if (!it.img && it.imgKey) {
+        const d = await getImage(it.imgKey);
+        if (typeof d === 'string' && d.startsWith('data:')) { it.img = d; hit++; }
+      }
+    }
+  }
+  updateAssetBadge();
+  if (hit && $('#assetLib') && !$('#assetLib').hidden) renderAssets();
+}
+
+function renderAssets() {
+  const p = ensureAssetStore(state.project);
+  const body = $('#assetBody');
+  const empty = $('#assetEmpty');
+  if (!body) return;
+  const any = ASSET_KINDS.some(k => assetList(k.key).length);
+  empty.hidden = !!any;
+  body.innerHTML = '';
+  if (!any) { $('#assetStats').innerHTML = ''; return; }
+
+  const cnt = (k) => assetList(k).length;
+  const done = ASSET_KINDS.reduce((n, k) => n + assetList(k.key).filter(assetReady).length, 0);
+  const all = ASSET_KINDS.reduce((n, k) => n + cnt(k.key), 0);
+  $('#assetStats').innerHTML = `
+    <div><b>${done}</b><span>已就绪</span></div>
+    <div><b>${all - done}</b><span>待补</span></div>
+    <div><b>${cnt('characters')}·${cnt('scenes')}·${cnt('props')}</b><span>人·景·物</span></div>`;
+
+  ASSET_KINDS.forEach((k) => {
+    const items = assetList(k.key);
+    if (!items.length) return;
+    const sec = document.createElement('section');
+    sec.className = 'asset-sec';
+    sec.innerHTML = `<h3>${k.label} <small>${k.hint}</small>
+      <button class="btn btn-small btn-ghost asset-sec-add" data-add="${k.key}">＋ 添加</button></h3>
+      <div class="asset-grid"></div>`;
+    const grid = sec.querySelector('.asset-grid');
+    items.forEach((it) => {
+      const src = assetSrc(it);
+      const card = document.createElement('div');
+      card.className = 'asset-card';
+      card.dataset.kind = k.key;
+      card.dataset.aid = it.id;
+      card.innerHTML = `
+        <div class="asset-thumb">${src ? `<img src="${src}" alt="" />` : '<span class="ph">暂无参考图</span>'}<span class="tagline">${k.label}</span></div>
+        <input class="asset-name" value="${esc(it.name)}" spellcheck="false" placeholder="名称" />
+        <textarea class="asset-desc" placeholder="设定：材质 / 颜色 / 版型 / 光线">${esc(it.desc || it.appearance || '')}</textarea>
+        <div class="asset-acts">
+          <button class="btn btn-small" data-act="gen">${src ? '重生成' : '生成'}</button>
+          <button class="btn btn-small btn-ghost" data-act="up">上传</button>
+          <button class="btn btn-small btn-ghost" data-act="del">清图</button>
+        </div>`;
+      grid.appendChild(card);
+    });
+    body.appendChild(sec);
+  });
+  updateAssetBadge();
+}
+
+function assetOf(kind, id) { return assetList(kind).find(x => x.id === id); }
+
+function assetPrompt(kind, it, style) {
+  const d = (it.desc || it.appearance || '').trim() || '按剧情常规处理';
+  if (kind === 'characters') {
+    return [
+      style.prefix,
+      '【用途】角色设定图，正面半身像，纯白背景，五官完整清晰，柔和平光，表情平静，看不到手',
+      `【人物设定，必须严格照画】${it.name}${it.identity ? `（${it.identity}）` : ''}：${d}`,
+      '【禁止】文字、水印、多人、全身、背影、遮挡脸部、夸张表情、复杂背景、分屏',
+    ].join('\n');
+  }
+  if (kind === 'scenes') {
+    return [
+      style.prefix,
+      '【用途】场景设定图，环境空镜，画面里没有任何人',
+      `【场景设定，必须严格照画】${it.name}：${d}`,
+      '【构图】广角，一点透视往里收，前中后景分层明确，光线方向固定，色调统一，画面铺满不留白',
+      '【禁止】人物、文字、水印、分屏、多视角拼贴、卡通简笔',
+    ].join('\n');
+  }
+  return [
+    style.prefix,
+    '【用途】道具设定图，单个物件，浅灰无缝背景，柔和影棚光，正面偏四分之三视角，质感与尺寸感清楚',
+    `【道具设定，必须严格照画】${it.name}：${d}`,
+    '【禁止】人物、手、文字、水印、多个物件、分屏、复杂背景',
+  ].join('\n');
+}
+
+async function genAssetImage(kind, id, btn) {
+  const p = ensureAssetStore(state.project);
+  const it = assetOf(kind, id);
+  if (!it) return;
+  if (demoActive()) { toast('演示模式不出图，切到真实接口再生成'); return; }
+  if (!state.cfg.imageModel) { toast('还没选图像模型：去「⚙ 接口」拉取模型列表'); return; }
+  const style = styleOf(p.styleId);
+  const old = btn?.innerHTML;
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 画…'; }
+  try {
+    const res = await genImage(state.cfg, {
+      prompt: assetPrompt(kind, it, style),
+      negative: style.negative,
+      size: '1024x1024',
+      asUrl: false,
+      signal: state.abort?.signal,
+    });
+    let d = res.b64 || '';
+    if (!d && res.url) d = await imageToDataURL(res.url, { proxy: state.cfg.proxy });
+    if (!d) throw new Error('没拿到图');
+    d = await shrinkDataURL(d, 900, 0.9);
+    it.img = d;
+    it.imgKey = `asset:${it.id}`;
+    await putImage(it.imgKey, d);
+    delete it.refUrl;
+    persistProject();
+    renderAssets();
+    toast(`${it.name} 的设定图好了`, 'ok');
+  } catch (e) {
+    toast('生成失败：' + friendlyApiError(e.message || String(e)), 'err');
+    if (btn) { btn.disabled = false; btn.innerHTML = old; }
+  }
+}
+
+function readFileAsDataURL(file) {
+  return new Promise((ok, no) => {
+    const fr = new FileReader();
+    fr.onload = () => ok(String(fr.result));
+    fr.onerror = () => no(new Error('读不到这个文件'));
+    fr.readAsDataURL(file);
+  });
+}
+
+async function uploadAssetImage(kind, id, file) {
+  try {
+    const raw = await readFileAsDataURL(file);
+    const small = await shrinkDataURL(raw, 900, 0.9);
+    const it = assetOf(kind, id);
+    if (!it) return;
+    it.img = small;
+    it.imgKey = `asset:${it.id}`;
+    await putImage(it.imgKey, small);
+    delete it.refUrl;
+    persistProject();
+    renderAssets();
+    toast(`已换上「${it.name}」的参考图`, 'ok');
+  } catch (e) { toast('上传失败：' + e.message, 'err'); }
+}
+
+const _imgCache = new Map();
+function loadImg(src) {
+  if (_imgCache.has(src)) return Promise.resolve(_imgCache.get(src));
+  return new Promise((ok) => {
+    const im = new Image();
+    im.onload = () => { _imgCache.set(src, im); ok(im); };
+    im.onerror = () => ok(null);
+    im.src = src;
+  });
+}
+
+/**
+ * 把这一格用到的资产拼成一张参考图：人物在前、场景居中、道具在后。
+ * 单张图喂给图生图，比纯文字描述更能锁住脸和道具。
+ */
+async function buildAssetSheet(panel) {
+  const p = ensureAssetStore(state.project);
+  if (!p) return { url: '', legend: '' };
+  const picked = [];
+  (panel.stage || []).forEach((st) => {
+    const c = (p.characters || []).find(x => x.name === st.name);
+    if (c && assetReady(c)) picked.push({ kind: '人物', it: c });
+  });
+  if (picked.length > 2) picked.length = 2;              // 参考图别太挤，主角优先
+  const sceneName = panel.sceneAsset || '';
+  const scene = (p.assets.scenes || []).find(x => x.name === sceneName)
+    || (p.assets.scenes || []).find(x => sceneName && x.name.includes(sceneName))
+    || (p.assets.scenes || []).find(x => panel.scene && panel.scene.includes(x.name));
+  if (scene && assetReady(scene)) picked.push({ kind: '场景', it: scene });
+  (panel.props || []).forEach((n) => {
+    const pr = (p.assets.props || []).find(x => x.name === n);
+    if (pr && assetReady(pr)) picked.push({ kind: '道具', it: pr });
+  });
+  const list = picked.slice(0, 4);
+  if (!list.length) return { url: '', legend: '' };
+
+  const TILE = 384, PAD = 8;
+  const cv = document.createElement('canvas');
+  cv.width = TILE * list.length + PAD * (list.length + 1);
+  cv.height = TILE + PAD * 2;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#f7f1e6';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  for (let i = 0; i < list.length; i++) {
+    const im = await loadImg(assetSrc(list[i].it));
+    if (!im) continue;
+    const x = PAD + i * (TILE + PAD), y = PAD;
+    const s = Math.max(TILE / im.width, TILE / im.height);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(x, y, TILE, TILE); ctx.clip();
+    ctx.drawImage(im, x + (TILE - im.width * s) / 2, y + (TILE - im.height * s) / 2, im.width * s, im.height * s);
+    ctx.restore();
+    ctx.strokeStyle = 'rgba(38,32,27,.22)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + .5, y + .5, TILE - 1, TILE - 1);
+  }
+  const legend = `参考图从左到右依次是：${list.map((x, i) => `第${i + 1}块=《${x.kind}｜${x.it.name}》`).join('，')}。只借鉴它们的长相、发型、服装、材质、陈设与颜色；背景、机位、构图、动作一律按本格描述重画，禁止照搬参考图的排版、白底与边框。`;
+  return { url: cv.toDataURL('image/jpeg', 0.86), legend };
+}
+
+function openAssets() {
+  ensureAssetStore(state.project);
+  renderAssets();
+  $('#assetLib').hidden = false;
+  hydrateAssets();
+}
+function closeAssets() { $('#assetLib').hidden = true; }
+
+/* ---------------- 画面库 ---------------- */
 
 const STATUS_TEXT = { idle: '待画', running: '画着…', fail: '失败' };
 
@@ -1362,6 +1628,63 @@ function bindEvents() {
 
 
   /* 资产库 */
+  $('#btnAssets').onclick = openAssets;
+  $('#btnAssetClose').onclick = closeAssets;
+  $('#btnAssetGenAll').onclick = async () => {
+    const todo = [];
+    ASSET_KINDS.forEach(k => assetList(k.key).forEach(it => { if (!assetReady(it)) todo.push([k.key, it.id]); }));
+    if (!todo.length) { toast('资产都齐了'); return; }
+    for (const [k, id] of todo) await genAssetImage(k, id, null);
+    renderAssets();
+  };
+  $('#assetBody').oninput = (e) => {
+    const card = e.target.closest('.asset-card');
+    if (!card) return;
+    const it = assetOf(card.dataset.kind, card.dataset.aid);
+    if (!it) return;
+    if (e.target.classList.contains('asset-name')) it.name = e.target.value.trim() || it.name;
+    else if (e.target.classList.contains('asset-desc')) {
+      if (card.dataset.kind === 'characters') it.appearance = e.target.value;
+      else it.desc = e.target.value;
+    }
+    persistProject();
+  };
+  let pendingUpload = null;
+  $('#assetBody').onclick = (e) => {
+    const addBtn = e.target.closest('[data-add]');
+    if (addBtn) {
+      const kind = addBtn.dataset.add;
+      const list = assetList(kind);
+      const it = { id: uid(kind === 'characters' ? 'ch' : kind === 'scenes' ? 'sc' : 'pr'), name: '新资产', desc: '' };
+      list.push(it);
+      ensureAssetStore(state.project);
+      persistProject();
+      renderAssets();
+      return;
+    }
+    const card = e.target.closest('.asset-card');
+    if (!card) return;
+    const kind = card.dataset.kind, id = card.dataset.aid;
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (!act) return;
+    if (act === 'gen') genAssetImage(kind, id, e.target.closest('button'));
+    if (act === 'up') { pendingUpload = { kind, id }; const f = $('#assetFile'); f.value = ''; f.click(); }
+    if (act === 'del') {
+      const it = assetOf(kind, id);
+      if (!it) return;
+      if (it.imgKey) delImage(it.imgKey);
+      delete it.img; delete it.imgKey; delete it.refUrl;
+      persistProject();
+      renderAssets();
+      toast('已清掉参考图');
+    }
+  };
+  $('#assetFile').onchange = (e) => {
+    const f = e.target.files?.[0];
+    if (f && pendingUpload) uploadAssetImage(pendingUpload.kind, pendingUpload.id, f);
+    pendingUpload = null;
+    e.target.value = '';
+  };
   $('#btnLibrary').onclick = openLibrary;
   $('#btnGoLibrary').onclick = openLibrary;
   $('#btnLibClose').onclick = closeLibrary;
@@ -1421,7 +1744,7 @@ async function hydrateImages() {
   for (const x of p.panels) {
     if (x.img || !x.hasImg) continue;
     const d = await getImage(x.id);
-    if (d) { x.img = d; hit++; }
+    if (typeof d === 'string' && d.startsWith('data:')) { x.img = d; hit++; }
   }
   if (hit) {
     updateThumbs();
@@ -1439,6 +1762,7 @@ function init() {
   requestAnimationFrame(() => moveStepInk($('#steps'), 0));
   if (state.cfg.refMode === 'url') $('#refUrlField').hidden = false;
   hydrateImages();
+  hydrateAssets();
   updateKeyNotice();
 }
 
