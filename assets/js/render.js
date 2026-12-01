@@ -292,6 +292,25 @@ function bandLayout(ctx, cell, inner, entries, baseFont) {
   return out;
 }
 
+
+/** 气泡带尾巴的整体路径：沿椭圆绕大半圈，留出开口，直接拉到尾巴尖再闭合 */
+function bubbleTailPath(ctx, cx, cy, rx, ry, rng, ang, spread, tipLen, seg = 96) {
+  const a1 = ang + spread;
+  const a2 = ang - spread + Math.PI * 2;
+  ctx.beginPath();
+  for (let i = 0; i <= seg; i++) {
+    const a = a1 + (a2 - a1) * (i / seg);
+    const n = 1 + (rng() - .5) * (2.2 / Math.max(rx, ry));
+    const x = cx + Math.cos(a) * rx * n;
+    const y = cy + Math.sin(a) * ry * n;
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  }
+  const ex = cx + Math.cos(ang) * rx * 0.99;
+  const ey = cy + Math.sin(ang) * ry * 0.99;
+  ctx.lineTo(ex + Math.cos(ang) * tipLen, ey + Math.sin(ang) * tipLen);
+  ctx.closePath();
+}
+
 /* ---------- 绘制气泡 ---------- */
 
 function drawBubble(ctx, b, { ink = '#241f1a', fill = '#fffdf6', inkW = 3, rng } = {}) {
@@ -323,24 +342,18 @@ function drawBubble(ctx, b, { ink = '#241f1a', fill = '#fffdf6', inkW = 3, rng }
     ctx.fill();
     ctx.stroke();
   } else {
-    ellipsePath(ctx, cx, cy, rx, ry, rng, 2.2);
-    ctx.fill();
-    ctx.stroke();
-    // 尾巴：指向说话人的脸；画外音（无 anchor）就不画尾巴
     if (b.tail) {
-    const dist = Math.hypot(b.tail.x - cx, b.tail.y - cy);
-    const ang = Math.atan2(b.tail.y - cy, b.tail.x - cx);
-    const bx = cx + Math.cos(ang) * rx * 0.92;
-    const by = cy + Math.sin(ang) * ry * 0.92;
-    const tipLen = Math.min(size * 2.4, Math.max(size * 1.1, dist * 0.5));
-    const spread = 0.28;
-    ctx.beginPath();
-    ctx.moveTo(bx + Math.cos(ang + Math.PI / 2) * size * 0.5, by + Math.sin(ang + Math.PI / 2) * size * 0.5);
-    ctx.lineTo(bx + Math.cos(ang) * tipLen, by + Math.sin(ang) * tipLen);
-    ctx.lineTo(bx + Math.cos(ang - Math.PI / 2 - spread) * size * 0.5, by + Math.sin(ang - Math.PI / 2 - spread) * size * 0.5);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+      // 尾巴和气泡是一整块：从气泡开口直接长出去，底面不留封口线
+      const ang = Math.atan2(b.tail.y - cy, b.tail.x - cx);
+      const dist = Math.hypot(b.tail.x - cx, b.tail.y - cy);
+      const tipLen = Math.min(size * 3.2, Math.max(size * 1.5, dist * 0.55));
+      bubbleTailPath(ctx, cx, cy, rx, ry, rng, ang, 0.155, tipLen);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ellipsePath(ctx, cx, cy, rx, ry, rng, 2.2);
+      ctx.fill();
+      ctx.stroke();
     }
   }
 

@@ -246,14 +246,14 @@ function digImage(j) {
   return out;
 }
 
-export async function genImage(cfg, { prompt, negative, size = '1024x1024', signal, n = 1, image = '' }) {
+export async function genImage(cfg, { prompt, negative, size = '1024x1024', signal, n = 1, image = '', asUrl = false }) {
   const body = {
     model: cfg.imageModel,
     prompt: negative ? `${prompt}\n\n【避免出现】${negative}` : prompt,
     n,
     size,
     // 优先要 base64：跨站图床多半没开 CORS，拿不到二进制就没法导出
-    response_format: 'b64_json',
+    response_format: asUrl ? 'url' : 'b64_json',
   };
   // 参考图（图生图）：多数中转沿用 OpenAI 的 image 字段，个别用 image_url
   if (image) body.image = image;

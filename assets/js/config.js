@@ -191,6 +191,7 @@ export const DEFAULT_CFG = {
   refMode: 'off',
   refUrl: '',
   motion: true,
+  lockChars: true,
 };
 
 export const PRESETS = {

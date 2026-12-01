@@ -325,8 +325,10 @@ function renderChars() {
     const d = document.createElement('div');
     d.className = 'char-card';
     d.innerHTML = `
-      <p class="cname">${c.name} <span class="crole">${c.identity || ''}</span></p>
-      <textarea data-char="${c.id}" placeholder="外观锚定：年龄 / 发型发色 / 瞳色 / 服装 / 标志物">${c.appearance || ''}</textarea>`;
+      <p class="cname">${c.name} <span class="crole">${c.identity || ''}</span>
+        ${c.refUrl ? `<img class="cref" src="${c.refUrl}" alt="定妆照" title="已锁定人物定妆照" />` : '<span class="cref-off" title="出第一格时自动生成定妆照">待定妆</span>'}
+      </p>
+      <textarea data-char="${c.id}" placeholder="外观锚定：性别年龄 / 发型发色 / 瞳色 / 体型 / 服装 / 标志物">${c.appearance || ''}</textarea>`;
     host.appendChild(d);
   });
   host.oninput = (e) => {
@@ -508,7 +510,7 @@ const BEAT_DIRECTION = {
   turn: '剧情反转的一刻，构图要有戏剧张力，强对比光影，大面积明暗分割',
 };
 
-function buildImagePrompt(panel, aspect = 1) {
+function buildImagePrompt(panel, aspect = 1, { charRef = false } = {}) {
   const p = state.project;
   const style = styleOf(p.styleId);
   const speakers = new Set((panel.dialogue || []).map(d => d.speaker));
@@ -537,9 +539,59 @@ function buildImagePrompt(panel, aspect = 1) {
     `【表演】${beat}`,
     stageLine ? `【站位，不可对调】${stageLine}${facing}。左右关系与上一格保持一致，不得越轴` : '',
     cast.length ? `【人物设定，必须与描述严格一致】${cast.join('；')}` : '',
+    '【人物一致性】同一角色在其他格子出现时必须是同一张脸：发型、发色、瞳色、体型、服装、辨识标记全部照抄【人物设定】，不许重新设计、不许换装、不许换脸',
     '【构图】主体清晰，前中后景分层，光影方向统一，画面有电影分镜的呼吸感；背景必须画满到画幅四边，不留空白纸面；下方或角落留一点干净区域，方便后期放气泡',
+    charRef ? '【参考图用法】参考图里的白底人物只用来锁长相、发型、服装，是角色设定图；背景、场景、机位、构图、动作必须完全按本格描述重新画，禁止沿用参考图的白底或背景' : '',
     '【禁止】画面内任何文字、对白气泡、边框、分格线、水印、签名；禁止左右站位对调、禁止越轴、禁止同一人出现两次、禁止多余的路人',
   ].filter(Boolean).join('\n');
+}
+
+/**
+ * 角色定妆照：每个角色只出一次，之后每格都拿它当参考图，把脸锁住。
+ * 这是跨格一致性最可靠的一招——文字写死了模型也可能漂，给张脸就不会。
+ */
+async function ensureCharRef(char, style) {
+  if (!char) return '';
+  if (char.refUrl) return char.refUrl;
+  if (char.refBusy) return '';
+  char.refBusy = true;
+  try {
+    const prompt = [
+      style.prefix,
+      '【用途】角色定妆照，正面半身像，纯白背景，五官完整清晰，柔和平光，表情平静，看不到手',
+      `【人物设定，必须严格照画】${char.name}${char.identity ? `（${char.identity}）` : ''}：${char.appearance || '外观按剧情常规'}`,
+      '【禁止】正文文字、水印、多人、全身、背影、遮挡脸部、夸张表情、复杂背景、分屏',
+    ].join('\n');
+    const res = await genImage(state.cfg, {
+      prompt, negative: style.negative, size: '1024x1024', asUrl: true, signal: state.abort?.signal,
+    });
+    if (res.url) {
+      char.refUrl = res.url;
+      persistProject();
+      return char.refUrl;
+    }
+    return '';
+  } catch (e) {
+    console.warn('定妆照失败', char.name, e.message);
+    return '';
+  } finally {
+    char.refBusy = false;
+  }
+}
+
+
+/** 定位用的小图：等比缩到 720 宽，压掉体积，接口更快更稳 */
+async function smallForLocate(dataUrl, max = 720) {
+  try {
+    const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = dataUrl; });
+    const scale = Math.min(1, max / Math.max(img.width, img.height));
+    if (scale >= 1) return dataUrl;
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(img.width * scale);
+    cv.height = Math.round(img.height * scale);
+    cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+    return cv.toDataURL('image/jpeg', 0.82);
+  } catch { return dataUrl; }
 }
 
 async function generateOne(panelId, manual = false) {
@@ -570,8 +622,18 @@ async function generateOne(panelId, manual = false) {
         const prev = [...p.panels].reverse().find(x => x.index < panel.index && (x.remoteUrl || x.refUrl));
         ref = prev?.remoteUrl || prev?.refUrl || '';
       }
+      // 人物锁定：先把这一格主角的定妆照拿出来当参考图
+      if (cfg.lockChars && !ref) {
+        const lead = (panel.stage || [])
+          .map(s => p.characters.find(c => c.name === s.name))
+          .find(Boolean);
+        if (lead) {
+          try { ref = await ensureCharRef(lead, style); } catch { ref = ''; }
+        }
+      }
+      const usingCharRef = !!(cfg.lockChars && ref);
       const res = await genImage(cfg, {
-        prompt: buildImagePrompt(panel, aspect),
+        prompt: buildImagePrompt(panel, aspect, { charRef: usingCharRef }),
         negative: style.negative,
         size,
         signal: state.abort?.signal,
@@ -587,11 +649,17 @@ async function generateOne(panelId, manual = false) {
       await putImage(panel.id, dataUrl);
       // 看一次图，把每个人的头在哪记下来——气泡尾巴要按真实位置指过去
       if (panel.stage?.length) {
-        try {
-          panel.faces = await locateFaces(cfg, dataUrl, panel.stage.map(x => x.name), { signal: state.abort?.signal });
-        } catch (e) {
-          console.warn('定位失败，退回按站位估算', panel.index, e.message);
-          panel.faces = {};
+        const names = panel.stage.map(x => x.name);
+        const small = await smallForLocate(dataUrl);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const got = await locateFaces(cfg, small, names, { signal: state.abort?.signal });
+            if (got && Object.keys(got).length) { panel.faces = got; break; }
+          } catch (e) {
+            console.warn('定位失败，重试', panel.index, attempt, e.message);
+          }
+          panel.faces = panel.faces || {};
+          await sleep(400);
         }
       }
     }
@@ -942,6 +1010,7 @@ function openSettings() {
   $('#selSizeMode').value = c.sizeMode || 'auto';
   $('#selConcurrency').value = String(c.concurrency || 2);
   $('#chkDemo').checked = !!c.demo;
+  $('#chkLockChars').checked = c.lockChars !== false;
   $('#chkProxy').checked = !!c.proxy;
   $('#chkMotion').checked = c.motion !== false;
   $('#selRefMode').value = c.refMode || 'off';
@@ -961,6 +1030,7 @@ function saveSettings() {
   c.sizeMode = $('#selSizeMode').value;
   c.concurrency = Number($('#selConcurrency').value);
   c.demo = $('#chkDemo').checked;
+  c.lockChars = $('#chkLockChars').checked;
   c.proxy = $('#chkProxy').checked;
   c.motion = $('#chkMotion').checked;
   c.refMode = $('#selRefMode').value;

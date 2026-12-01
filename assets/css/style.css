@@ -858,3 +858,7 @@ body.no-motion * { animation-duration: .001ms !important; transition-duration: .
   color: #7a5a18;
   letter-spacing: .02em;
 }
+
+/* 角色卡上的定妆照缩略图 */
+.cref { width: 34px; height: 34px; object-fit: cover; border-radius: 6px; border: 1px solid rgba(36,31,26,.18); vertical-align: middle; margin-left: 6px; }
+.cref-off { font-size: 10.5px; color: #9a8a72; border: 1px dashed rgba(154,138,114,.6); border-radius: 5px; padding: 1px 6px; margin-left: 6px; }
