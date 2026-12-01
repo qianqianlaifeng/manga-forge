@@ -2,6 +2,8 @@
    render.js —— 成页渲染：宫格 / 描边 / 气泡 / 旁白 / 拟声
    ============================================================ */
 
+import { INSETS } from './layout.js';
+
 const HAND_FONT = `'LXGW WenKai','LXGW WenKai Screen','Kaiti SC','STKaiti','KaiTi','楷体',serif`;
 
 const clampN = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -435,7 +437,7 @@ function drawBubble(ctx, b, { ink = '#241f1a', fill = '#fffdf6', inkW = 3, rng }
       // 尾巴和气泡是一整块：从气泡开口直接长出去，底面不留封口线
       const ang = Math.atan2(b.tail.y - cy, b.tail.x - cx);
       const dist = Math.hypot(b.tail.x - cx, b.tail.y - cy);
-      const tipLen = clampN(dist * 0.34, size * 0.85, size * 1.9);   // 尾巴是短指针，不做长矛
+      const tipLen = clampN(dist * 0.34, size * 1.15, size * 2.1);   // 尾巴是短指针：太短会变成一坨圆点
       bubbleTailPath(ctx, cx, cy, rx, ry, rng, ang, 0.155, tipLen);
       ctx.fill();
       ctx.stroke();
@@ -698,6 +700,33 @@ function cellPath(ctx, cell, rect) {
   ctx.closePath();
 }
 
+
+/** 细节插页：从本页某格的画面里再抠一块放大，压在角落——漫画最常用的强调手法 */
+function drawInset(ctx, img, rect, focus, { inkW = 3, zoom = 2.1 } = {}) {
+  const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+  const fx = focus ? focus.x : 0.5, fy = focus ? focus.y : 0.42;
+  // 取一块比 inset 更小的原图区域（zoom 倍），再填满 inset
+  const scale = Math.max(rect.w / iw, rect.h / ih) * zoom;
+  const w = iw * scale, h = ih * scale;
+  const dx = rect.x + rect.w / 2 - fx * w;
+  const dy = rect.y + rect.h / 2 - fy * h;
+  ctx.save();
+  ctx.shadowColor = 'rgba(36,31,26,.28)';
+  ctx.shadowBlur = 14;
+  ctx.shadowOffsetY = 4;
+  ctx.fillStyle = '#fffdf6';
+  ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+  ctx.shadowColor = 'transparent';
+  ctx.beginPath(); ctx.rect(rect.x, rect.y, rect.w, rect.h); ctx.clip();
+  ctx.drawImage(img, dx, dy, w, h);
+  ctx.restore();
+  ctx.save();
+  ctx.strokeStyle = '#241f1a';
+  ctx.lineWidth = inkW;
+  ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+  ctx.restore();
+}
+
 /* ---------- 主渲染 ---------- */
 
 /**
@@ -722,7 +751,10 @@ export function renderPage({
   ctx.fillStyle = '#fffdf6';
   ctx.fillRect(0, 0, W, H);
 
-  const g = gutter;
+  // 竖向格缝窄（同时/连续），横向格缝宽（时间跨度）——漫画里"缝宽就是时间"
+  const gx = gutter * 0.78;
+  const gy = gutter * 1.28;
+  const g = gx;
   // 页边距：留出装订白边，主格出血到纸边——漫画"破框"的基本手法
   const MX = Math.round(W * 0.026);
   const MY = Math.round(H * 0.022);
@@ -737,10 +769,10 @@ export function renderPage({
     const L = cell.x < 0.001, R = cell.x + cell.w > 0.999;
     const Tp = cell.y < 0.001, B = cell.y + cell.h > 0.999;
     const rect = {
-      x: MX + cell.x * IX + (L ? 0 : g / 2),
-      y: MY + cell.y * IY + (Tp ? 0 : g / 2),
-      w: cell.w * IX - (L ? 0 : g / 2) - (R ? 0 : g / 2),
-      h: cell.h * IY - (Tp ? 0 : g / 2) - (B ? 0 : g / 2),
+      x: MX + cell.x * IX + (L ? 0 : gx / 2),
+      y: MY + cell.y * IY + (Tp ? 0 : gy / 2),
+      w: cell.w * IX - (L ? 0 : gx / 2) - (R ? 0 : gx / 2),
+      h: cell.h * IY - (Tp ? 0 : gy / 2) - (B ? 0 : gy / 2),
     };
     if (bleed && ci === mainIdx) {
       if (L) { rect.w += MX; rect.x = 0; }
@@ -859,6 +891,20 @@ export function renderPage({
       entries.filter(d => d.type === 'sfx').forEach(e => drawSfx(ctx, e, rect, { inkW: inkWidth, rng, blocked, map: panel._map || null }));
     }
   });
+
+  // 细节插页：叠在本页某个角上，一眼看出"这里要强调"
+  const ins = INSETS[page.id];
+  if (ins && panels[ins.index]) {
+    const pIns = panels[ins.index];
+    const imgIns = images.get(pIns.id);
+    if (imgIns && imgIns.naturalWidth) {
+      const ir = {
+        x: ins.x * W, y: ins.y * H, w: ins.w * W, h: ins.h * H,
+      };
+      const f = pIns.faces && Object.values(pIns.faces)[0];
+      drawInset(ctx, imgIns, ir, f, { inkW: inkWidth });
+    }
+  }
 
   // 页码
   if (showNo) {

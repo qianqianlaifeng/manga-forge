@@ -30,6 +30,32 @@ export const TEMPLATES = [
 ];
 
 
+
+/* ---------------- 有层次的版式：splash / wide / small / sliver / inset ---------------- */
+TEMPLATES.push(
+  // 上通栏建立 + 两条细格 + 底部压轴大格（三层节奏，最像连载漫画的一页）
+  T('s4r', '建立·细条·压轴', [[0, 0, 1, .42], [0, .42, .5, .17], [.5, .42, .5, .17], [0, .59, 1, .41]], { tags: ['节奏', '层次'] }),
+  // 竖细条（sliver）：一眼特写，时间被拖慢
+  T('s2s', '竖条特写', [[0, 0, .68, 1], [.68, 0, .32, 1]], { tags: ['特写', 'sliver'] }),
+  // 横向细条 + 大格：电影字幕式
+  T('s3w', '细条·大格·细条', [[0, 0, 1, .14], [0, .14, 1, .72], [0, .86, 1, .14]], { tags: ['电影感'] }),
+  // 一大 + 三小错落（非对称，避免四角十字）
+  T('s4x', '一大三小错落', [[0, 0, 1, .44], [0, .44, .38, .56], [.38, .44, .62, .28], [.38, .72, .62, .28]], { tags: ['层次', '非对称'] }),
+  // 五格：大格 + 两细格 + 两中格（明确的主次）
+  T('s5r', '主格·细格·中格', [[0, 0, 1, .4], [0, .4, .5, .16], [.5, .4, .5, .16], [0, .56, .52, .44], [.52, .56, .48, .44]], { tags: ['节奏', '层次'] }),
+  // 六格阶梯：尺寸逐级变小，眼睛往下走
+  T('s6s', '六格阶梯', [[0, 0, 1, .32], [0, .32, .72, .24], [.72, .32, .28, .24], [0, .56, .56, .22], [.56, .56, .44, .22], [0, .78, 1, .22]], { tags: ['阶梯', '层次'] }),
+  // 七格：两张细条插在最上面做节拍
+  T('s7r', '双细条·五格', [[0, 0, .5, .12], [.5, 0, .5, .12], [0, .12, 1, .3], [0, .42, .5, .29], [.5, .42, .5, .29], [0, .71, .5, .29], [.5, .71, .5, .29]], { tags: ['节拍', 'sliver'] }),
+);
+
+// 重叠小格（inset）：先画大格，再把小格叠在角落上——漫画里用来做"细节插页"
+export const INSETS = {
+  s2h: { index: 1, x: .04, y: .06, w: .3, h: .26 },
+  s3t: { index: 1, x: .06, y: .66, w: .26, h: .24 },
+  s4r: { index: 3, x: .72, y: .02, w: .24, h: .2 },
+};
+
 /* ---------------- 非矩形分格 + 电影感变格 ---------------- */
 
 // poly 用整页 0~1 绝对坐标，x/y/w/h 取包围盒（排版、裁切、气泡都用包围盒）
@@ -185,12 +211,25 @@ export function autoLayout(panels, { format = 'page', densityBias = 3 } = {}) {
 
       let best = INF, bestT = null;
       for (const t of cands) {
-        const areas = t.cells.map(c => c.w * c.h).sort((a, b) => b - a);
+        const rawAreas = t.cells.map(c => c.w * c.h);
+        const maxA = Math.max(...rawAreas), minA = Math.min(...rawAreas);
+        const areas = rawAreas.slice().sort((a, b) => b - a);
         let fit = 0;
         for (let x = 0; x < k; x++) fit += Math.abs((areas[x] || 0) - (desired[x] || 0));
 
         // 页面基础开销 + 面积分配误差
         let cost = 10 + fit * 100;
+        // 一页 4~6 格是连载漫画的常态：太少像画册，太多挤成邮票
+        cost += Math.abs(k - 5) * 3.2;
+        if (k >= 7) cost += 22;
+
+        // 层次感：六格一样大就是幻灯片。面积极差太小要罚，主格够大要给奖励
+        const sizeSpread = maxA - minA;
+        if (k >= 3 && sizeSpread < 0.06) cost += 9;
+        if (k >= 4 && sizeSpread > 0.26) cost -= 4.5;
+        // 每页至少要有一格是"小格"（≤1/8 页）或细条，用来调节奏
+        const hasSliver = t.cells.some(c => (c.w < 0.26 || c.h < 0.16));
+        if (k >= 4 && !hasSliver) cost += 3;
 
         // 大格留给高潮；别把普通推进做成整页
         if (k === 1) {
@@ -229,7 +268,33 @@ export function autoLayout(panels, { format = 'page', densityBias = 3 } = {}) {
     });
     cur = j;
   }
-  return rebalance(pages, panels);
+  return varyTemplates(rebalance(pages, panels), panels);
+}
+
+/** 相邻两页不许用同一个版式：格数不变的前提下换一个候选，避免整本长得一样 */
+function varyTemplates(pages, panels) {
+  const map = new Map(panels.map(p => [p.id, p]));
+  for (let i = 1; i < pages.length; i++) {
+    const prev = pages[i - 1], cur = pages[i];
+    if (prev.id !== cur.id) continue;
+    const k = cur.panelIds.length;
+    const group = cur.panelIds.map(id => map.get(id)).filter(Boolean);
+    const want = group.map(p => Number(p.importance) || 3);
+    const alt = templatesFor(k, 'page')
+      .filter(t => t.id !== prev.id)
+      .map(t => {
+        const areas = t.cells.map(c => c.w * c.h);
+        let fit = 0;
+        const impMax = Math.max(...want);
+        // 大格给重要的一格
+        const bigIdx = areas.indexOf(Math.max(...areas));
+        fit += Math.abs((areas[bigIdx] || 0) - 0.55) + (impMax >= 4 ? 0 : 0.4);
+        return { t, fit };
+      })
+      .sort((a, b) => a.fit - b.fit)[0];
+    if (alt) pages[i] = { ...alt.t, panelIds: cur.panelIds };
+  }
+  return pages;
 }
 
 /** 连续两页都是整页大格时合并成一页双格，避免整本都是单格页 */

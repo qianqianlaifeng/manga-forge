@@ -505,6 +505,23 @@ function findCellOf(panelId) {
   return null;
 }
 
+const ANGLE_DIR = {
+  '平视': '平视机位，与人物眼睛同高，稳定克制',
+  '俯拍': '俯拍高机位，从上方压下来，人物显得小、空间显得空',
+  '仰拍': '仰拍低机位，人物显得高大有压迫感，天际线从身后升起',
+  '过肩': '过肩镜头，前景留另一个人的肩背轮廓（虚焦），视线越肩看过去',
+  '荷兰角': '荷兰角倾斜构图，地平线歪斜，制造不安与失衡',
+  '主观视角': '第一人称主观视角，像角色亲眼看到的一样，手或前景物件可入画',
+};
+const FRAMING_DIR = {
+  '建立环境': '建立镜头：环境占大面积，人物小比例出现，先交代空间关系',
+  '人物关系': '双人关系镜头：两人同框前后错开，视线相接，体量相当',
+  '单人推进': '单人推进：主体居中偏一侧，动作进行中，背景简化',
+  '情绪特写': '情绪特写：脸占画面一半以上，眼神是绝对焦点，背景压暗',
+  '物件特写': '物件特写：只拍关键道具，浅景深，材质纹理清楚',
+  '反应镜头': '反应镜头：拍听者的表情与身体反应，不给他看镜头',
+};
+
 const BEAT_DIRECTION = {
   dialogue: '两人（或一人一景）对谈的瞬间，视线交汇，脸部表情是重点，背景适度虚化',
   action: '动作的爆发瞬间，肢体张力夸张，衣摆头发有动态，画面有速度感与冲击力',
@@ -537,6 +554,8 @@ function buildImagePrompt(panel, aspect = 1, { charRef = false, assetLegend = ''
   return [
     style.prefix,
     `【镜头】${panel.shot || '中景'}，单幅完整画面，${shape}`,
+    panel.angle ? `【机位】${ANGLE_DIR[panel.angle] || panel.angle}` : '',
+    panel.framing ? `【取景】${FRAMING_DIR[panel.framing] || panel.framing}` : '',
     panel.scene ? `【场景】${panel.scene}` : '',
     panel.action ? `【画面】${panel.action}` : '',
     `【表演】${beat}`,
@@ -547,6 +566,7 @@ function buildImagePrompt(panel, aspect = 1, { charRef = false, assetLegend = ''
     assetLegend ? `【参考图】${assetLegend}` : '',
     assetLegend ? '【构图改写，优先于参考图】参考图只用来认人和认物：景别、机位高度、人物朝向、前中后景层次、光影方向必须按【镜头】【画面】重新安排；相邻格之间构图必须有变化，禁止把参考图的构图、站位、道具位置原样搬过来；参考图如果与本格场景相似，也要换一个角度重画' : '',
     charRef ? '【参考图用法】参考图里的白底人物只用来锁长相、发型、服装，是角色设定图；背景、场景、机位、构图、动作必须完全按本格描述重新画，禁止沿用参考图的白底或背景' : '',
+    '【与相邻格的差异】这一格的机位角度与取景方式必须和前后格明显不同：不许每格都用同高的双人全景，不许所有格都拍胸口以上，景别要远近交替',
     '【禁止】画面内任何文字、对白气泡、边框、分格线、水印、签名；禁止左右站位对调、禁止越轴、禁止同一人出现两次、禁止多余的路人',
   ].filter(Boolean).join('\n');
 }
@@ -858,16 +878,22 @@ function renderAssets() {
     const grid = sec.querySelector('.asset-grid');
     items.forEach((it) => {
       const src = assetSrc(it);
+      const st = it._st || (src ? 'done' : 'idle');
+      const stText = { running: '画中…', fail: '失败', done: '', idle: '' }[st] || '';
       const card = document.createElement('div');
       card.className = 'asset-card';
       card.dataset.kind = k.key;
       card.dataset.aid = it.id;
       card.innerHTML = `
-        <div class="asset-thumb">${src ? `<img src="${src}" alt="" />` : '<span class="ph">暂无参考图</span>'}<span class="tagline">${k.label}</span></div>
+        <div class="asset-thumb${st === 'running' ? ' is-busy' : ''}">
+          ${src ? `<img src="${src}" alt="" />` : '<span class="ph">暂无参考图</span>'}
+          <span class="tagline">${k.label}</span>
+          ${stText ? `<span class="asset-state ${st}">${stText}</span>` : ''}
+        </div>
         <input class="asset-name" value="${esc(it.name)}" spellcheck="false" placeholder="名称" />
         <textarea class="asset-desc" placeholder="设定：材质 / 颜色 / 版型 / 光线">${esc(it.desc || it.appearance || '')}</textarea>
         <div class="asset-acts">
-          <button class="btn btn-small" data-act="gen">${src ? '重生成' : '生成'}</button>
+          <button class="btn btn-small" data-act="gen" ${st === 'running' ? 'disabled' : ''}>${src ? '重生成' : '生成'}</button>
           <button class="btn btn-small btn-ghost" data-act="up">上传</button>
           <button class="btn btn-small btn-ghost" data-act="del">清图</button>
         </div>`;
@@ -907,16 +933,49 @@ function assetPrompt(kind, it, style) {
   ].join('\n');
 }
 
+function demoAssetImage(it, kind) {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 512;
+  const c = cv.getContext('2d');
+  const g = c.createLinearGradient(0, 0, 512, 512);
+  g.addColorStop(0, '#f6efe0'); g.addColorStop(1, '#e2d5c0');
+  c.fillStyle = g; c.fillRect(0, 0, 512, 512);
+  c.fillStyle = 'rgba(38,32,27,.14)';
+  for (let i = 0; i < 12; i++) c.fillRect(0, i * 44, 512, 1);
+  c.fillStyle = '#3a332c';
+  c.textAlign = 'center';
+  c.font = '600 34px sans-serif';
+  c.fillText(it.name.slice(0, 10), 256, 240);
+  c.font = '20px sans-serif';
+  c.fillStyle = 'rgba(58,51,44,.6)';
+  c.fillText(`占位·${kind === 'characters' ? '人物' : kind === 'scenes' ? '场景' : '道具'}`, 256, 285);
+  return cv.toDataURL('image/jpeg', 0.88);
+}
+
 async function genAssetImage(kind, id, btn) {
   const p = ensureAssetStore(state.project);
   const it = assetOf(kind, id);
   if (!it) return;
-  if (demoActive()) { toast('演示模式不出图，切到真实接口再生成'); return; }
-  if (!state.cfg.imageModel) { toast('还没选图像模型：去「⚙ 接口」拉取模型列表'); return; }
+  if (it._busy) return;
+  const demo = demoActive();
+  if (!demo && !state.cfg.imageModel) {
+    toast('还没选图像模型：去「⚙ 接口」拉取模型列表里挑一个，或打开演示模式先看流程', 'err');
+    return;
+  }
   const style = styleOf(p.styleId);
-  const old = btn?.innerHTML;
-  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 画…'; }
+  it._busy = true; it._st = 'running';
+  renderAssets();
   try {
+    if (demo) {
+      await sleep(420);
+      const d = demoAssetImage(it, kind);
+      it.img = d; it.imgKey = `asset:${it.id}`;
+      await putImage(it.imgKey, d);
+      it._st = 'done';
+      persistProject();
+      renderAssets();
+      return true;
+    }
     const res = await genImage(state.cfg, {
       prompt: assetPrompt(kind, it, style),
       negative: style.negative,
@@ -932,12 +991,18 @@ async function genAssetImage(kind, id, btn) {
     it.imgKey = `asset:${it.id}`;
     await putImage(it.imgKey, d);
     delete it.refUrl;
+    it._st = 'done';
     persistProject();
     renderAssets();
-    toast(`${it.name} 的设定图好了`, 'ok');
+    return true;
   } catch (e) {
-    toast('生成失败：' + friendlyApiError(e.message || String(e)), 'err');
-    if (btn) { btn.disabled = false; btn.innerHTML = old; }
+    it._st = 'fail';
+    it._err = friendlyApiError(e.message || String(e));
+    renderAssets();
+    console.warn('资产生成失败', it.name, e.message);
+    return false;
+  } finally {
+    it._busy = false;
   }
 }
 
@@ -1630,12 +1695,27 @@ function bindEvents() {
   /* 资产库 */
   $('#btnAssets').onclick = openAssets;
   $('#btnAssetClose').onclick = closeAssets;
-  $('#btnAssetGenAll').onclick = async () => {
+  $('#btnAssetGenAll').onclick = async (e) => {
+    const btn = e.currentTarget;
+    if (btn.dataset.busy === '1') return;
     const todo = [];
     ASSET_KINDS.forEach(k => assetList(k.key).forEach(it => { if (!assetReady(it)) todo.push([k.key, it.id]); }));
-    if (!todo.length) { toast('资产都齐了'); return; }
-    for (const [k, id] of todo) await genAssetImage(k, id, null);
-    renderAssets();
+    if (!todo.length) { toast('资产都齐了，可以整本出画了', 'ok'); return; }
+    btn.dataset.busy = '1';
+    const old = btn.innerHTML;
+    let ok = 0, fail = 0;
+    for (let i = 0; i < todo.length; i++) {
+      const [k, id] = todo[i];
+      btn.innerHTML = `✦ 补齐中 ${i + 1}/${todo.length}`;
+      const it = assetOf(k, id);
+      it._st = 'running';
+      const done = await genAssetImage(k, id, null) || await genAssetImage(k, id, null);
+      done ? ok++ : fail++;
+      renderAssets();
+    }
+    btn.innerHTML = old;
+    btn.dataset.busy = '0';
+    toast(fail ? `补齐 ${ok} 张，${fail} 张失败，可单张重试` : `${ok} 张资产全部就绪`, fail ? 'err' : 'ok');
   };
   $('#assetBody').oninput = (e) => {
     const card = e.target.closest('.asset-card');

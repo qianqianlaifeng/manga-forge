@@ -19,11 +19,13 @@ export function buildSystemPrompt(style, density = 'normal') {
   "characters": [{"name":"","identity":"","appearance":""}],
   "scenes": [{"name":"","desc":""}],
   "props": [{"name":"","desc":""}],
-  "panels": [{"shot":"","scene":"","sceneAsset":"","props":[],"axis":"","stage":[{"name":"","side":"L"}],"action":"","beat":"dialogue","importance":3,"dialogue":[{"type":"speech","speaker":"","text":"","offscreen":false}]}]
+  "panels": [{"shot":"","angle":"","framing":"","scene":"","sceneAsset":"","props":[],"axis":"","stage":[{"name":"","side":"L"}],"action":"","beat":"dialogue","importance":3,"dialogue":[{"type":"speech","speaker":"","text":"","offscreen":false}]}]
 }
 
 【字段规则】
 - shot：只能从 大远景 / 远景 / 全景 / 中景 / 中近景 / 近景 / 特写 / 大特写 里选一个。
+- angle：机位角度，只能从 平视 / 俯拍 / 仰拍 / 过肩 / 荷兰角(倾斜) / 主观视角 里选一个。相邻两格不许重复同一个 angle，连续三格至少出现两种角度。
+- framing：这一格拍什么，只能从 建立环境 / 人物关系 / 单人推进 / 情绪特写 / 物件特写 / 反应镜头 里选一个。连续三格不许都是"单人推进"，对话段里至少每三格插一个 物件特写 或 反应镜头。
 - scene：地点·时间·氛围，≤20 字，例："长安城 雪夜 街口 冷蓝月光"。
 - action：画面描述 40~80 字。必须写清：主体人物在画面中的位置与朝向、正在做的动作、表情、关键道具、背景环境、光线方向。不要写台词，不要写心理活动，不要出现"镜头/分镜/画面"这类元词，只写画得出来的东西。
 - beat：这一格的情节功能，只能选 dialogue(对话/交锋) / action(动作/追逐/打斗) / scene(环境空镜/交代) / emotion(情绪/特写/静止) / turn(反转/揭示/高潮)。它决定排版时自动匹配哪种宫格。
@@ -111,6 +113,8 @@ function normalizePanel(raw, index) {
     id: uid('pn'),
     index,
     shot,
+    angle: ['平视', '俯拍', '仰拍', '过肩', '荷兰角', '主观视角'].includes(raw?.angle) ? raw.angle : '',
+    framing: ['建立环境', '人物关系', '单人推进', '情绪特写', '物件特写', '反应镜头'].includes(raw?.framing) ? raw.framing : '',
     axis: String(raw?.axis || raw?.axisKey || '').trim().slice(0, 24),
     stage,
     scene: String(raw?.scene || raw?.location || '').trim().slice(0, 40),
@@ -214,8 +218,44 @@ export async function splitStoryboard({ cfg, text, style, density = 'normal', ch
   }
 
   panels = panels.map((p, i) => ({ ...p, index: i + 1 }));
+  diversifyAngles(panels);
   applyAxis(panels);
   return { characters: chars, scenes: sceneAssets, props: propAssets, panels };
+}
+
+/**
+ * 机位节奏：模型偷懒时会连续给同一个角度/同一种拍法，这里按节拍补位。
+ * 规则：相邻格角度不同；对话段每三格至少一个物件特写或反应镜头。
+ */
+export function diversifyAngles(panels) {
+  const ANGLES = ['平视', '俯拍', '仰拍', '过肩', '荷兰角'];
+  panels.forEach((p, i) => {
+    const prev = panels[i - 1]?.angle || '';
+    if (!p.angle) {
+      const pick = ANGLES.filter(a => a !== prev);
+      p.angle = pick[(i * 2 + Math.floor(i / 3)) % pick.length];
+    }
+    if (p.angle === prev) {
+      const pick = ANGLES.find(a => a !== prev);
+      if (pick) p.angle = pick;
+    }
+    if (!p.framing) {
+      if (p.beat === 'scene') p.framing = '建立环境';
+      else if (p.beat === 'emotion') p.framing = '情绪特写';
+      else if (p.beat === 'action') p.framing = '反应镜头';
+      else if ((p.dialogue || []).length >= 2) p.framing = '人物关系';
+      else p.framing = '单人推进';
+    }
+  });
+  // 连续三格都是单人推进 → 中间那格改成反应/物件
+  for (let i = 2; i < panels.length; i++) {
+    const trio = panels.slice(i - 2, i + 1);
+    if (trio.every(p => p.framing === '单人推进')) {
+      trio[1].framing = '反应镜头';
+      trio[1].shot = '特写';
+    }
+  }
+  return panels;
 }
 
 /**
@@ -377,6 +417,7 @@ export function demoStoryboard({ text, density = 'normal' }) {
     });
   });
 
+  diversifyAngles(panels);
   applyAxis(panels);
 
   // 演示也要把资产拆出来，界面上才看得出三本册子怎么用

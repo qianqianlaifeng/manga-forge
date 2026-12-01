@@ -908,3 +908,13 @@ body.no-motion * { animation-duration: .001ms !important; transition-duration: .
 .asset-acts .btn { flex: 1; padding: 4px 6px; font-size: .72rem; }
 .asset-sec-add { margin-left: auto; }
 .asset-hint { font-size: .74rem; color: var(--ink-3); margin: 6px 0 0; line-height: 1.6; }
+
+/* 资产卡状态 */
+.asset-thumb.is-busy img { opacity: .45; filter: grayscale(.3); }
+.asset-state {
+  position: absolute; right: 6px; bottom: 6px; font-size: .66rem; letter-spacing: .04em;
+  padding: 2px 7px; border-radius: 999px; background: rgba(255,253,246,.92); color: var(--ink-2);
+}
+.asset-state.running { color: #8a5a1f; }
+.asset-state.fail { color: #b23b30; border: 1px solid rgba(178,59,48,.35); }
+.asset-card .btn[disabled] { opacity: .5; pointer-events: none; }
