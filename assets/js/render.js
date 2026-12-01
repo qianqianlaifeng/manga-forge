@@ -106,6 +106,55 @@ function cloudPath(ctx, cx, cy, rx, ry, rng) {
   ctx.closePath();
 }
 
+
+/** 画面细节图：把格子缩成小网格，统计每格边缘能量，用来找"安静"的空白区放气泡 */
+function detailMap(img, rect, cols = 18, rows = 24, geom = null) {
+  const cv = document.createElement('canvas');
+  cv.width = cols; cv.height = rows;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  let sx, sy, sw, sh;
+  if (geom) {
+    const sc = geom.scale;
+    sx = (rect.x - geom.dx) / sc; sy = (rect.y - geom.dy) / sc;
+    sw = rect.w / sc; sh = rect.h / sc;
+  } else {
+    const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+    const ir = iw / ih, rr = rect.w / rect.h;
+    if (ir > rr) { sh = ih; sw = sh * rr; sx = (iw - sw) / 2; sy = 0; }
+    else { sw = iw; sh = sw / rr; sx = 0; sy = (ih - sh) / 2; }
+  }
+  try { ctx.drawImage(img, sx, sy, sw, sh, 0, 0, cols, rows); } catch { return null; }
+  let d;
+  try { d = ctx.getImageData(0, 0, cols, rows).data; } catch { return null; }
+  const lum = new Float32Array(cols * rows);
+  for (let i = 0; i < lum.length; i++) lum[i] = (d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114) / 255;
+  const busy = new Float32Array(cols * rows);
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const c = lum[y * cols + x];
+      let g = 0;
+      if (x + 1 < cols) g += Math.abs(c - lum[y * cols + x + 1]);
+      if (y + 1 < rows) g += Math.abs(c - lum[(y + 1) * cols + x]);
+      if (x > 0) g += Math.abs(c - lum[y * cols + x - 1]) * 0.5;
+      if (y > 0) g += Math.abs(c - lum[(y - 1) * cols + x]) * 0.5;
+      busy[y * cols + x] = g;
+    }
+  }
+  return { busy, cols, rows };
+}
+
+/** 一块矩形覆盖区域的"热闹程度"，越大越不适合放字 */
+function areaBusy(map, box, rect) {
+  if (!map) return 0.35;
+  const c0 = Math.max(0, Math.floor((box.x - rect.x) / rect.w * map.cols));
+  const c1 = Math.min(map.cols - 1, Math.floor((box.x + box.w - rect.x) / rect.w * map.cols));
+  const r0 = Math.max(0, Math.floor((box.y - rect.y) / rect.h * map.rows));
+  const r1 = Math.min(map.rows - 1, Math.floor((box.y + box.h - rect.y) / rect.h * map.rows));
+  let sum = 0, n = 0;
+  for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) { sum += map.busy[r * map.cols + c]; n++; }
+  return n ? Math.min(1, (sum / n) * 6) : 0.4;
+}
+
 /* ---------- 气泡文字测算 ---------- */
 
 function fitText(ctx, text, maxW, baseSize, maxLines = 5) {
@@ -115,6 +164,31 @@ function fitText(ctx, text, maxW, baseSize, maxLines = 5) {
     ctx.font = `${size}px ${HAND_FONT}`;
     lines = wrapText(ctx, text, maxW);
     if (lines.length <= maxLines && lines.length * size * 1.32 <= maxW * 2.1) break;
+  }
+  // 孤字：末行只剩一两个字很难看，先试着少一行等分，再试等分同一行数
+  if (lines.length > 1) {
+    const bare = (l) => (l || '').replace(/[。！？…，、；：""'']/g, '').length;
+    if (bare(lines[lines.length - 1]) <= 2) {
+      // 以"字 + 紧跟的标点"为一个单元，按单元等分，句读才不会甩到下一行开头
+      const units = [];
+      for (const ch of lines.join('')) {
+        if (/[，。、；：？！…）"'']/.test(ch) && units.length) units[units.length - 1] += ch;
+        else units.push(ch);
+      }
+      const trySplit = (n) => {
+        if (n < 1 || units.length < n) return null;
+        const per = Math.ceil(units.length / n);
+        const arr = [];
+        for (let i = 0; i < n; i++) arr.push(units.slice(i * per, (i + 1) * per).join(''));
+        const filled = arr.filter(Boolean);
+        if (filled.length !== n) return null;
+        ctx.font = `${size}px ${HAND_FONT}`;
+        const okW = filled.every(l => ctx.measureText(l).width <= maxW * 1.04);
+        const okTail = bare(filled[filled.length - 1]) >= 2;
+        return okW && okTail ? filled : null;
+      };
+      lines = trySplit(lines.length - 1) || trySplit(lines.length) || lines;
+    }
   }
   if (lines.length > maxLines) {
     lines = lines.slice(0, maxLines);
@@ -150,7 +224,7 @@ function bubbleBox(type, textW, blockH, size) {
 /**
  * 在格子内排布气泡：先放旁白，再放对白；挤不下就缩字号重试。
  */
-function planBubbles(ctx, cell, entries, { baseFont = 24 } = {}) {
+function planBubbles(ctx, cell, entries, { baseFont = 24, map = null, blocked = [] } = {}) {
   const inner = {
     x: cell.x + cell.w * 0.045,
     y: cell.y + cell.h * 0.045,
@@ -159,6 +233,8 @@ function planBubbles(ctx, cell, entries, { baseFont = 24 } = {}) {
   };
   const occupied = [];
   const out = [];
+  // 小格配小字：字号跟着格子走，别让气泡把格塞满
+  const fb = Math.max(13, Math.min(baseFont, cell.w * 0.062, cell.h * 0.055));
 
   const overlapArea = (a, b) => {
     const x = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
@@ -194,8 +270,8 @@ function planBubbles(ctx, cell, entries, { baseFont = 24 } = {}) {
     let fallback = null;
 
     for (const scale of [1, 0.92, 0.84, 0.76, 0.66]) {
-      const fs = Math.max(10, baseFont * scale);
-      const maxTextW = Math.min(zone.w * (isNarr ? 0.92 : 0.8), inner.w - fs * 1.6);
+      const fs = Math.max(10, fb * scale);
+      const maxTextW = Math.min(zone.w * (isNarr ? 0.92 : 0.84), inner.w * (isNarr ? 0.92 : 0.54), inner.w - fs * 1.6);
       const fit = fitText(ctx, e.text, maxTextW, fs, 4);
       const size = fit.size;
       const lines = fit.lines;
@@ -209,16 +285,19 @@ function planBubbles(ctx, cell, entries, { baseFont = 24 } = {}) {
         cx: clampN(cx, inner.x + bw / 2, inner.x + inner.w - bw / 2),
         cy: clampN(cy, inner.y + bh / 2, inner.y + inner.h - bh / 2),
       });
-      if (side) {
-        add(zone.x + bw / 2, inner.y + bh / 2);
-        add(zone.x + zone.w - bw / 2, inner.y + bh / 2);
-        add(zone.x + bw / 2, inner.y + inner.h - bh / 2);
-        add(zone.x + zone.w - bw / 2, inner.y + inner.h - bh / 2);
-        add(zone.x + zone.w / 2, inner.y + bh / 2);
-      } else {
-        add(inner.x + bw / 2, inner.y + bh / 2);
-        add(inner.x + inner.w - bw / 2, inner.y + bh / 2);
-        add(inner.x + inner.w / 2, inner.y + bh / 2);
+      // 通用落点：四角 + 上下中
+      add(inner.x + bw / 2, inner.y + bh / 2);
+      add(inner.x + inner.w - bw / 2, inner.y + bh / 2);
+      add(inner.x + bw / 2, inner.y + inner.h - bh / 2);
+      add(inner.x + inner.w - bw / 2, inner.y + inner.h - bh / 2);
+      add(inner.x + inner.w / 2, inner.y + bh / 2);
+      add(inner.x + inner.w / 2, inner.y + inner.h - bh / 2);
+      if (anchor) {
+        // 贴着说话人：头顶上方 / 下巴下方 / 左右肩侧——短尾巴，最像漫画
+        add(anchor.x, anchor.y - bh / 2 - size * 1.1);
+        add(anchor.x, anchor.y + bh / 2 + size * 1.6);
+        add(anchor.x - bw / 2 - size * 0.7, anchor.y - bh * 0.1);
+        add(anchor.x + bw / 2 + size * 0.7, anchor.y - bh * 0.1);
       }
 
       let pick = null;
@@ -227,9 +306,19 @@ function planBubbles(ctx, cell, entries, { baseFont = 24 } = {}) {
         let overlap = 0;
         for (const o of occupied) overlap += overlapArea(box, o);
         let score = (overlap / (bw * bh)) * 130;
+
+        // 压到任何一张脸都是硬伤，重罚
+        for (const f of blocked) {
+          const fa = overlapArea(box, f);
+          if (fa > 0) score += (fa / (bw * bh)) * 420 + 30;
+        }
+        // 负空间：越安静的地方越好放字
+        score += areaBusy(map, box, cell) * 120;
+
         if (anchor) {
           if (contains(box, anchor, size * 0.45)) score += 55;          // 别糊住说话人的脸
-          score += (Math.abs(c.cx - anchor.x) / inner.w) * 8;           // 贴着说话人那一侧
+          score += (Math.abs(c.cx - anchor.x) / inner.w) * 26;          // 贴着说话人那一侧
+          score += (Math.abs(c.cy - anchor.y) / inner.h) * 16;          // 也别甩到页面另一端
         } else {
           score += (c.cy - inner.y) / inner.h * 3;
         }
@@ -346,7 +435,7 @@ function drawBubble(ctx, b, { ink = '#241f1a', fill = '#fffdf6', inkW = 3, rng }
       // 尾巴和气泡是一整块：从气泡开口直接长出去，底面不留封口线
       const ang = Math.atan2(b.tail.y - cy, b.tail.x - cx);
       const dist = Math.hypot(b.tail.x - cx, b.tail.y - cy);
-      const tipLen = Math.min(size * 3.2, Math.max(size * 1.5, dist * 0.55));
+      const tipLen = clampN(dist * 0.34, size * 0.85, size * 1.9);   // 尾巴是短指针，不做长矛
       bubbleTailPath(ctx, cx, cy, rx, ry, rng, ang, 0.155, tipLen);
       ctx.fill();
       ctx.stroke();
@@ -388,12 +477,29 @@ function drawNarration(ctx, b, { ink = '#241f1a', inkW = 3, rng }) {
   ctx.restore();
 }
 
-function drawSfx(ctx, entry, cell, { ink = '#241f1a', inkW = 3, rng }) {
+function drawSfx(ctx, entry, cell, { ink = '#241f1a', inkW = 3, rng, blocked = [], map = null }) {
   const text = (entry.text || '').replace(/[.．…。]{2,}/g, '').trim().slice(0, 4);
   if (!text) return;
   const size = Math.min(cell.w * 0.19, cell.h * 0.11, 128, (cell.w * 0.5) / Math.max(3, text.length) * 1.6);
-  const x = cell.x + cell.w * 0.7 + (rng() - .5) * cell.w * 0.06;
-  const y = cell.y + cell.h * 0.72 + (rng() - .5) * cell.h * 0.05;
+  // 拟声字落点：几个位置里挑最不挤的，别压脸也别压在主体身上
+  const half = { w: cell.w * 0.22, h: cell.h * 0.1 };
+  const spots = [[0.72, 0.74], [0.26, 0.76], [0.74, 0.24], [0.26, 0.26], [0.5, 0.84], [0.5, 0.18]];
+  let bestSpot = spots[0], bestScore = Infinity;
+  spots.forEach(([sx, sy], i) => {
+    const bx = cell.x + cell.w * sx, by = cell.y + cell.h * sy;
+    const box = { x: bx - half.w, y: by - half.h, w: half.w * 2, h: half.h * 2 };
+    let sc = i * 1.5;                                   // 右下角是漫画惯例
+    for (const b of blocked) {
+      const ox = Math.max(0, Math.min(box.x + box.w, b.x + b.w) - Math.max(box.x, b.x));
+      const oy = Math.max(0, Math.min(box.y + box.h, b.y + b.h) - Math.max(box.y, b.y));
+      sc += (ox * oy) / (box.w * box.h) * 400;
+    }
+    sc += areaBusy(map, box, cell) * 90;
+    if (sc < bestScore) { bestScore = sc; bestSpot = [sx, sy]; }
+  });
+  const fx = bestSpot[0], fy = bestSpot[1];
+  const x = cell.x + cell.w * fx + (rng() - .5) * cell.w * 0.04;
+  const y = cell.y + cell.h * fy + (rng() - .5) * cell.h * 0.04;
   ctx.save();
   ctx.beginPath();
   ctx.rect(cell.x + 2, cell.y + 2, cell.w - 4, cell.h - 4);
@@ -438,13 +544,28 @@ function drawPlaceholder(ctx, rect, idx, bw) {
   ctx.restore();
 }
 
-function drawCover(ctx, img, rect, { bw = false, tone = 0.06 } = {}) {
+/** 裁切几何：有人脸时优先保住头，别把脑袋切掉 */
+function coverGeom(img, rect, focus) {
   const iw = img.naturalWidth || img.width;
   const ih = img.naturalHeight || img.height;
   const scale = Math.max(rect.w / iw, rect.h / ih);
   const w = iw * scale, h = ih * scale;
-  const dx = rect.x + (rect.w - w) / 2;
-  const dy = rect.y + (rect.h - h) / 2;
+  let dx = rect.x + (rect.w - w) / 2;
+  // 没有定位信息时也略微偏上取景——人像/中景的头通常在画面上半部
+  let dy = rect.y + (rect.h - h) * (h > rect.h + 1 ? 0.34 : 0.5);
+  if (focus) {
+    if (w > rect.w + 1) {
+      dx = clampN(rect.x + rect.w * 0.5 - focus.x * w, rect.x + rect.w - w, rect.x);
+    }
+    if (h > rect.h + 1) {
+      dy = clampN(rect.y + rect.h * 0.40 - focus.y * h, rect.y + rect.h - h, rect.y);
+    }
+  }
+  return { dx, dy, w, h, scale };
+}
+
+function drawCover(ctx, img, rect, { bw = false, tone = 0.06, focus = null } = {}) {
+  const { dx, dy, w, h } = coverGeom(img, rect, focus);
   ctx.save();
   ctx.beginPath(); ctx.rect(rect.x, rect.y, rect.w, rect.h); ctx.clip();
   if (bw) ctx.filter = 'grayscale(1) contrast(1.08)';
@@ -465,6 +586,105 @@ function drawCover(ctx, img, rect, { bw = false, tone = 0.06 } = {}) {
   ctx.restore();
 }
 
+
+/* ---------- 漫画质感层：网点 / 集中线 / 速度线 ---------- */
+
+let _tonePattern = null;
+function tonePattern(ctx) {
+  if (_tonePattern) return _tonePattern;
+  const s = 6;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = s;
+  const c = cv.getContext('2d');
+  c.fillStyle = '#000';
+  c.beginPath();
+  c.arc(s * 0.5, s * 0.5, s * 0.3, 0, Math.PI * 2);
+  c.fill();
+  _tonePattern = ctx.createPattern(cv, 'repeat');
+  return _tonePattern;
+}
+
+/** 网点：印刷感的关键，暗部压一层细网点 */
+function applyTone(ctx, rect, alpha = 0.1) {
+  const pat = tonePattern(ctx);
+  if (!pat) return;
+  ctx.save();
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = pat;
+  ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+  ctx.restore();
+}
+
+/** 集中线：从画面边缘收向焦点。主体所在区域要抹掉，线不许压在脸上 */
+function focusLines(ctx, rect, focus, { count = 108, inner = 0.2, alpha = 0.42, rng, clear = [] } = {}) {
+  const W = Math.max(2, Math.ceil(rect.w));
+  const H = Math.max(2, Math.ceil(rect.h));
+  const cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  const g = cv.getContext('2d');
+  const cx = (focus ? focus.x : rect.x + rect.w / 2) - rect.x;
+  const cy = (focus ? focus.y : rect.y + rect.h / 2) - rect.y;
+  const innerR = Math.min(W, H) * inner;
+  const maxR = Math.hypot(W, H) * 1.2;
+  g.fillStyle = `rgba(28,24,20,${alpha})`;
+  for (let i = 0; i < count; i++) {
+    const ang = (i / count) * Math.PI * 2 + rng() * 0.02;
+    const wd = 0.002 + rng() * 0.011;
+    const r0 = innerR * (0.85 + rng() * 0.5);
+    g.beginPath();
+    g.moveTo(cx + Math.cos(ang - wd) * r0, cy + Math.sin(ang - wd) * r0);
+    g.lineTo(cx + Math.cos(ang) * maxR, cy + Math.sin(ang) * maxR);
+    g.lineTo(cx + Math.cos(ang + wd) * r0, cy + Math.sin(ang + wd) * r0);
+    g.closePath();
+    g.fill();
+  }
+  // 主体区（头 + 身体）擦干净，只留背景里的线
+  g.globalCompositeOperation = 'destination-out';
+  clear.forEach((z) => {
+    const zx = z.x - rect.x, zy = z.y - rect.y;
+    const rg = g.createRadialGradient(zx, zy + z.h * 0.1, Math.min(z.w, z.h) * 0.18, zx, zy + z.h * 0.1, Math.max(z.w, z.h) * 0.72);
+    rg.addColorStop(0, 'rgba(0,0,0,1)');
+    rg.addColorStop(0.62, 'rgba(0,0,0,.92)');
+    rg.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = rg;
+    g.beginPath();
+    g.ellipse(zx, zy + z.h * 0.1, z.w * 0.72, z.h * 0.86, 0, 0, Math.PI * 2);
+    g.fill();
+    // 身体立柱也擦掉，别把人画成花边
+    const bg2 = g.createLinearGradient(0, zy, 0, zy + z.h * 2.4);
+    bg2.addColorStop(0, 'rgba(0,0,0,.95)');
+    bg2.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = bg2;
+    g.fillRect(zx - z.w * 0.5, zy, z.w, z.h * 2.4);
+  });
+  g.globalCompositeOperation = 'source-over';
+  ctx.save();
+  ctx.beginPath(); ctx.rect(rect.x, rect.y, rect.w, rect.h); ctx.clip();
+  ctx.drawImage(cv, rect.x, rect.y);
+  ctx.restore();
+}
+
+/** 速度线：横向拖影，动作格用 */
+function speedLines(ctx, rect, { count = 24, alpha = 0.3, rng, dir = 1 } = {}) {
+  ctx.save();
+  ctx.beginPath(); ctx.rect(rect.x, rect.y, rect.w, rect.h); ctx.clip();
+  ctx.strokeStyle = `rgba(36,31,26,${alpha})`;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < count; i++) {
+    const y = rect.y + rng() * rect.h;
+    const len = rect.w * (0.16 + rng() * 0.46);
+    const room = Math.max(1, rect.w - len);
+    const x0 = dir > 0 ? rect.x + rng() * room : rect.x + rect.w - len - rng() * room;
+    ctx.lineWidth = 1 + rng() * 2.2;
+    ctx.beginPath();
+    ctx.moveTo(x0, y);
+    ctx.lineTo(x0 + len, y + (rng() - .5) * 5);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 /* ---------- 主渲染 ---------- */
 
 /**
@@ -476,6 +696,7 @@ function drawCover(ctx, img, rect, { bw = false, tone = 0.06 } = {}) {
 export function renderPage({
   page, panels, images, width = 1240,
   bubbleFont = 24, inkWidth = 3.6, bw = false, gutter = 26, pageNo = 1, showNo = true,
+  bleed = true, tone = true, fxLines = true,
 }) {
   const W = width;
   const H = Math.round(width * (page.ratio || 1.5));
@@ -489,24 +710,83 @@ export function renderPage({
   ctx.fillRect(0, 0, W, H);
 
   const g = gutter;
+  // 页边距：留出装订白边，主格出血到纸边——漫画"破框"的基本手法
+  const MX = Math.round(W * 0.026);
+  const MY = Math.round(H * 0.022);
+  const IX = W - MX * 2, IY = H - MY * 2;
+  let mainIdx = 0, mainArea = -1;
+  page.cells.forEach((c, i) => {
+    const a = c.w * c.h;
+    if (a > mainArea) { mainArea = a; mainIdx = i; }
+  });
 
   page.cells.forEach((cell, ci) => {
+    const L = cell.x < 0.001, R = cell.x + cell.w > 0.999;
+    const Tp = cell.y < 0.001, B = cell.y + cell.h > 0.999;
     const rect = {
-      x: cell.x * W + g / 2,
-      y: cell.y * H + g / 2,
-      w: cell.w * W - g,
-      h: cell.h * H - g,
+      x: MX + cell.x * IX + (L ? 0 : g / 2),
+      y: MY + cell.y * IY + (Tp ? 0 : g / 2),
+      w: cell.w * IX - (L ? 0 : g / 2) - (R ? 0 : g / 2),
+      h: cell.h * IY - (Tp ? 0 : g / 2) - (B ? 0 : g / 2),
     };
+    if (bleed && ci === mainIdx) {
+      if (L) { rect.w += MX; rect.x = 0; }
+      if (Tp) { rect.h += MY; rect.y = 0; }
+      if (R) rect.w += MX;
+      if (B) rect.h += MY;
+    }
     if (rect.w <= 4 || rect.h <= 4) return;
     const panel = panels[ci];
     const rng = mulberry32(1000 + ci * 37 + pageNo * 7);
+
+    // 人脸是"原图相对坐标"，落到画布上必须过一遍裁切几何，否则气泡/特教会偏
+    const toCanvas = (f) => {
+      const gm = panel?._geom;
+      const px = gm ? gm.dx + f.x * gm.w : rect.x + f.x * rect.w;
+      const py = gm ? gm.dy + f.y * gm.h : rect.y + f.y * rect.h;
+      return {
+        x: clampN(px, rect.x + rect.w * 0.06, rect.x + rect.w * 0.94),
+        y: clampN(py, rect.y + rect.h * 0.08, rect.y + rect.h * 0.92),
+      };
+    };
 
     ctx.save();
     ctx.beginPath(); ctx.rect(rect.x, rect.y, rect.w, rect.h); ctx.clip();
 
     const img = panel ? images.get(panel.id) : null;
+    // 人脸均值当裁切焦点：短格里也不许把头切掉
+    let focus = null;
+    if (panel && panel.faces) {
+      const fs2 = Object.values(panel.faces).filter(f => f && isFinite(f.x) && isFinite(f.y));
+      if (fs2.length) {
+        focus = {
+          x: fs2.reduce((a, f) => a + f.x, 0) / fs2.length,
+          y: fs2.reduce((a, f) => a + f.y, 0) / fs2.length,
+        };
+      }
+    }
+    if (panel && img) {
+      const geom = coverGeom(img, { x: rect.x, y: rect.y, w: rect.w, h: rect.h }, focus);
+      panel._geom = geom;
+      panel._map = detailMap(img, { x: rect.x, y: rect.y, w: rect.w, h: rect.h }, 18, 24, geom);
+    }
     if (img && img.complete !== false && (img.naturalWidth || img.width)) {
-      drawCover(ctx, img, rect, { bw, tone: bw ? 0.04 : 0.09 });
+      drawCover(ctx, img, rect, { bw, tone: bw ? 0.04 : 0.09, focus });
+      if (tone) applyTone(ctx, rect, bw ? 0.16 : 0.1);
+      // 情绪格：集中线；动作格：速度线；空镜：不加特效，留白呼吸
+      const beat = panel.beat || '';
+      const imp = Number(panel.importance) || 3;
+      if (fxLines && (beat === 'turn' || imp >= 5)) {
+        const fp = panel.faces && Object.values(panel.faces)[0];
+        const clear = Object.values(panel.faces || {}).map(f => {
+          const p2 = toCanvas(f);
+          return { x: p2.x, y: p2.y - rect.h * 0.06, w: rect.w * 0.3, h: rect.h * 0.34 };
+        });
+        focusLines(ctx, rect, fp ? toCanvas(fp) : null,
+          { rng, alpha: beat === 'turn' ? 0.44 : 0.3, count: 108, clear });
+      } else if (fxLines && beat === 'action') {
+        speedLines(ctx, rect, { rng, alpha: 0.28 });
+      }
     } else {
       drawPlaceholder(ctx, rect, (panel?.index ?? ci + 1), bw);
     }
@@ -542,14 +822,22 @@ export function renderPage({
       return {
         ...d,
         side: x < 0.5 ? 'L' : 'R',
-        anchor: { x: rect.x + x * rect.w, y: rect.y + y * rect.h },
+        anchor: toCanvas({ x, y }),
       };
     });
     if (entries.length) {
-      const plan = planBubbles(ctx, rect, entries.filter(d => d.type !== 'sfx'), { baseFont: bubbleFont });
+      // 人脸禁区：定位到的头再放大一圈，气泡不许压上去
+      const blocked = Object.values(faces || {}).map(f => {
+        const p2 = toCanvas(f);
+        const w = rect.w * 0.26, h = rect.h * 0.3;
+        return { x: p2.x - w / 2, y: p2.y - h * 0.62, w, h };
+      });
+      const plan = planBubbles(ctx, rect, entries.filter(d => d.type !== 'sfx'), {
+        baseFont: bubbleFont, map: panel._map || null, blocked,
+      });
       plan.filter(b => b.type !== 'narration').forEach(b => drawBubble(ctx, b, { inkW: inkWidth, rng }));
       plan.filter(b => b.type === 'narration').forEach(b => drawNarration(ctx, b, { inkW: inkWidth, rng }));
-      entries.filter(d => d.type === 'sfx').forEach(e => drawSfx(ctx, e, rect, { inkW: inkWidth, rng }));
+      entries.filter(d => d.type === 'sfx').forEach(e => drawSfx(ctx, e, rect, { inkW: inkWidth, rng, blocked, map: panel._map || null }));
     }
   });
 

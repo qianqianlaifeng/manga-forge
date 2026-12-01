@@ -26,7 +26,7 @@ export function buildSystemPrompt(style, density = 'normal') {
 - action：画面描述 40~80 字。必须写清：主体人物在画面中的位置与朝向、正在做的动作、表情、关键道具、背景环境、光线方向。不要写台词，不要写心理活动，不要出现"镜头/分镜/画面"这类元词，只写画得出来的东西。
 - beat：这一格的情节功能，只能选 dialogue(对话/交锋) / action(动作/追逐/打斗) / scene(环境空镜/交代) / emotion(情绪/特写/静止) / turn(反转/揭示/高潮)。它决定排版时自动匹配哪种宫格。
 - importance：1~5。5=整页大格（情绪爆发/动作高潮/关键反转）；4=半页大格（重要场面）；3=常规推进；1~2=小格过渡或细节特写。
-- dialogue：0~2 条。type 取 speech(对话) / thought(心声) / shout(喊叫) / narration(旁白) / sfx(拟声，如"砰——""哗啦")。speaker 用角色名，旁白填"旁白"。单条 ≤30 字，口语化，可精简但不得改意。
+- dialogue：0~2 条，一条一句，不要把两句塞进一个气泡。type 取 speech(对话) / thought(心声，画成云朵气泡) / shout(喊叫，画成爆炸框) / whisper(气声、耳语，画成虚线框) / narration(旁白，画成方框) / sfx(拟声，如"砰——""哗啦"，最多 4 个字)。speaker 用角色名，旁白填"旁白"，拟声填"音效"。单条 ≤30 字，口语化，可精简但不得改意。文本里不要带引号、不要带"某某说："前缀。
 - characters：本段出现的角色。appearance 必须是可画的固定特征，按这个顺序写死、一格都不许改：①性别+年龄段（例：六十多岁的男性老人）②发型发色（用短 tag，如 黑长直 / 银白短发 / 高马尾）③瞳色 ④体型 ⑤服装（写清颜色与版型）⑥一个辨识标记（痣 / 疤 / 固定发饰 / 眼镜 / 拐杖这类一眼能认出的东西）。这些是跨格保持同一张脸的锚点，不要写性格和气质，一次写死，后续绘制要靠它保持一致性；identity 写身份。
 - stage：这一格里**真正出现在画面中**的人，以及他在观众眼里的左右位置。side 只填 L / C / R（L=画面左三分之一，C=正中，R=画面右三分之一）。单人构图填一个人即可，空镜填 []。
 - axis：轴线编号。同一场戏、同一组人物、镜头没有跨过人物连线时，写同一个字符串（例："巷口·门外"）。一旦换场、换机位到对面、或新场面，换一个新的字符串。
@@ -86,7 +86,7 @@ function normalizePanel(raw, index) {
     .filter(d => d && (d.text || d.line))
     .slice(0, 3)
     .map(d => ({
-      type: ['speech', 'thought', 'shout', 'narration', 'sfx'].includes(d.type) ? d.type : 'speech',
+      type: ['speech', 'thought', 'shout', 'whisper', 'narration', 'sfx'].includes(d.type) ? d.type : 'speech',
       speaker: String(d.speaker || d.name || '').trim() || '旁白',
       text: String(d.text || d.line || '').trim().slice(0, 60),
       offscreen: !!d.offscreen,

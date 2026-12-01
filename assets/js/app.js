@@ -161,6 +161,7 @@ function repaint() {
       width: 960,
       bubbleFont: Number($('#rngBubble')?.value || 24) * 1.6,
       inkWidth: Number($('#selInk')?.value || 3.6) * 1.55,
+      ...craftOpts(),
       bw: style.bw,
       pageNo: i + 1,
     });
@@ -940,7 +941,12 @@ function renderPagesEditor() {
 
 /* ---------------- 导出 ---------------- */
 
-async function renderForExport(pageIndex) {
+function craftOpts() {
+  const on = state.cfg?.craft !== false;
+  return { tone: on, fxLines: on, bleed: on };
+}
+
+function renderForExport(pageIndex) {
   const p = state.project;
   const page = p.pages[pageIndex];
   const map = new Map(p.panels.map(x => [x.id, x]));
@@ -954,6 +960,7 @@ async function renderForExport(pageIndex) {
     inkWidth: Number($('#selInk').value || 3.6) * 2.2,
     bw: styleOf(p.styleId).bw,
     pageNo: pageIndex + 1,
+    ...craftOpts(),
   });
 }
 
@@ -1011,6 +1018,7 @@ function openSettings() {
   $('#selConcurrency').value = String(c.concurrency || 2);
   $('#chkDemo').checked = !!c.demo;
   $('#chkLockChars').checked = c.lockChars !== false;
+  $('#chkCraft').checked = c.craft !== false;
   $('#chkProxy').checked = !!c.proxy;
   $('#chkMotion').checked = c.motion !== false;
   $('#selRefMode').value = c.refMode || 'off';
@@ -1031,6 +1039,7 @@ function saveSettings() {
   c.concurrency = Number($('#selConcurrency').value);
   c.demo = $('#chkDemo').checked;
   c.lockChars = $('#chkLockChars').checked;
+  c.craft = $('#chkCraft').checked;
   c.proxy = $('#chkProxy').checked;
   c.motion = $('#chkMotion').checked;
   c.refMode = $('#selRefMode').value;
