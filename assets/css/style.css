@@ -456,7 +456,13 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.12); }
 }
 .char-card .cname { margin: 0 0 7px; font-size: 13px; font-weight: 700; display: flex; justify-content: space-between; gap: 8px; }
 .char-card .crole { font-size: 11px; font-weight: 400; color: var(--ink-3); }
-.char-card textarea { display: block; width: 100%; min-height: 58px; font-size: 12px; padding: 7px 8px; resize: none; }
+.char-card textarea {
+  display: block; width: 100%; min-height: 62px; font-size: 12.5px; line-height: 1.75;
+  padding: 8px 0 2px; resize: none;
+  background: transparent; border: 0; border-top: 1px dashed var(--line-2); border-radius: 0;
+  color: var(--ink);
+}
+.char-card textarea:focus { box-shadow: none; background: rgba(255, 255, 255, .6); border-top-color: rgba(200, 67, 59, .5); }
 .panel-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 4px 0 14px; }
 .pill {
   font-size: 11.5px; padding: 4px 10px; border-radius: 999px;
