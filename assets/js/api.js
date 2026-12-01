@@ -116,6 +116,47 @@ export async function chatText(cfg, { system, user, temperature = 0.7, maxTokens
 }
 
 /** 从任意文本里抠出第一个 JSON 对象/数组 */
+/**
+ * 定位：看图找出每个角色头部中心的相对坐标（0~1）。
+ * 气泡尾巴能不能指对人，全靠这一步——猜站位不如直接看图。
+ */
+export async function locateFaces(cfg, dataUrl, names, { signal } = {}) {
+  const list = (names || []).filter(Boolean);
+  if (!list.length || !dataUrl) return {};
+  const prompt = `画面里可能出现这些角色：${list.join('、')}。
+请只看图，找出**实际出现在画面里**的每个人的头部中心，给出相对坐标（以图片左上角为原点，x、y 都是 0~1 的小数，1 表示整幅宽/高）。
+只输出 JSON，不要解释：
+{"people":[{"name":"角色名（必须从上面列表里选，找不到就省略这个角色）","x":0.5,"y":0.3,"facing":"left"}]}
+facing 填这个人脸朝的方向：left / right / front。`;
+  const body = {
+    model: cfg.textModel,
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: prompt },
+        { type: 'image_url', image_url: { url: dataUrl } },
+      ],
+    }],
+    temperature: 0.1,
+    max_tokens: 500,
+    stream: false,
+  };
+  const j = await post(cfg, '/chat/completions', body, { timeout: 120000, signal });
+  const msg = j?.choices?.[0]?.message;
+  let content = msg?.content;
+  if (Array.isArray(content)) content = content.map(c => c.text || '').join('');
+  const obj = extractJSON(String(content || '{}'));
+  const out = {};
+  for (const p of obj.people || []) {
+    const name = String(p.name || '').trim();
+    const x = Number(p.x), y = Number(p.y);
+    if (!name || !list.includes(name)) continue;
+    if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) continue;
+    out[name] = { x, y, facing: String(p.facing || '').toLowerCase() };
+  }
+  return out;
+}
+
 export function extractJSON(text) {
   let s = String(text || '').trim();
   s = s.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();

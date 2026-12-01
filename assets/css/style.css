@@ -850,3 +850,11 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.12); }
 }
 body.no-motion .wash i, body.no-motion .fx-canvas { display: none; }
 body.no-motion * { animation-duration: .001ms !important; transition-duration: .06s !important; }
+
+/* 分镜行里的站位标签：让用户一眼看到这格谁在左谁在右 */
+.stage-chip {
+  background: rgba(217, 164, 65, .14);
+  border: 1px dashed rgba(180, 130, 40, .5);
+  color: #7a5a18;
+  letter-spacing: .02em;
+}

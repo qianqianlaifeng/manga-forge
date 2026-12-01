@@ -4,6 +4,8 @@
 
 const HAND_FONT = `'LXGW WenKai','LXGW WenKai Screen','Kaiti SC','STKaiti','KaiTi','楷体',serif`;
 
+const clampN = (v, a, b) => (v < a ? a : v > b ? b : v);
+
 function mulberry32(a) {
   return function () {
     a |= 0; a = a + 0x6D2B79F5 | 0;
@@ -157,86 +159,101 @@ function planBubbles(ctx, cell, entries, { baseFont = 24 } = {}) {
   };
   const occupied = [];
   const out = [];
-  const area = inner.w * inner.h;
 
   const overlapArea = (a, b) => {
     const x = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
     const y = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
     return x * y;
   };
+  const contains = (box, pt, pad = 0) =>
+    pt.x > box.x - pad && pt.x < box.x + box.w + pad &&
+    pt.y > box.y - pad && pt.y < box.y + box.h + pad;
 
-  // 旁白优先占位，避免被对白压住
-  const ordered = [...entries].sort((a, b) =>
-    (a.type === 'narration' ? 0 : 1) - (b.type === 'narration' ? 0 : 1)).slice(0, 4);
+  // 旁白先占位，对白后放（对白要贴着说话人，位置更挑）
+  const ordered = [...entries]
+    .sort((a, b) => (a.type === 'narration' ? 0 : 1) - (b.type === 'narration' ? 0 : 1))
+    .slice(0, 4);
 
-  const greedy = [];
-  let greedyOverlap = 0;
-  let needBand = false;
-
-  ordered.forEach((e, i) => {
+  ordered.forEach((e) => {
     const type = e.type || 'speech';
     const isNarr = type === 'narration';
-    let best = null;
-    let ok = null;
+    const side = (e.side === 'L' || e.side === 'R') ? e.side : '';
+    // 说话人的脸：优先用看图定位到的真实坐标，没有就按站位估
+    const anchor = e.anchor
+      || (side === 'L' ? { x: cell.x + cell.w * 0.28, y: cell.y + cell.h * 0.3 }
+        : side === 'R' ? { x: cell.x + cell.w * 0.72, y: cell.y + cell.h * 0.3 }
+          : side === 'C' ? { x: cell.x + cell.w * 0.5, y: cell.y + cell.h * 0.3 } : null);
+    const halfW = inner.w * 0.5;
+    const onLeft = anchor ? anchor.x < cell.x + cell.w * 0.5 : side === 'L';
+    const zone = anchor
+      ? (onLeft ? { x: inner.x, w: halfW } : { x: inner.x + inner.w - halfW, w: halfW })
+      : (side === 'L' ? { x: inner.x, w: halfW }
+        : side === 'R' ? { x: inner.x + inner.w - halfW, w: halfW } : { x: inner.x, w: inner.w });
 
-    for (const scale of [1, 0.9, 0.8, 0.72]) {
+    let best = null;
+    let fallback = null;
+
+    for (const scale of [1, 0.92, 0.84, 0.76, 0.66]) {
       const fs = Math.max(10, baseFont * scale);
-      const maxTextW = Math.min(inner.w * (isNarr ? 0.8 : 0.68), inner.w - fs * 1.9);
+      const maxTextW = Math.min(zone.w * (isNarr ? 0.92 : 0.8), inner.w - fs * 1.6);
       const fit = fitText(ctx, e.text, maxTextW, fs, 4);
       const size = fit.size;
       const lines = fit.lines;
       const { textW, blockH } = measureLines(ctx, lines, size);
-      const bx = bubbleBox(type, textW, blockH, size);
-      // 气泡吃不下这段文字就换个更小的字号重来，绝不硬压
-      // 留出一圈安全边，爆炸框的尖角不许顶到画格边上
-      if (bx.bw > inner.w * 0.86 || bx.bh > inner.h * 0.80) continue;
-      const bw = bx.bw;
-      const bh = bx.bh;
+      const box0 = bubbleBox(type, textW, blockH, size);
+      const bw = Math.max(box0.bw, size * 2.1);
+      const bh = box0.bh;
 
-      const bottom = inner.y + inner.h - bh / 2;
-      const cands = isNarr ? [
-        { cx: inner.x + bw / 2, cy: inner.y + bh / 2, pref: 0 },
-        { cx: inner.x + inner.w - bw / 2, cy: inner.y + bh / 2, pref: 0.5 },
-        { cx: inner.x + inner.w / 2, cy: inner.y + bh / 2, pref: 2.2 },
-        { cx: inner.x + bw / 2, cy: bottom, pref: 3 },
-      ] : [
-        { cx: inner.x + bw / 2, cy: bottom, pref: 0 },
-        { cx: inner.x + inner.w - bw / 2, cy: bottom, pref: 0.4 },
-        { cx: inner.x + bw / 2, cy: inner.y + bh / 2, pref: 1.3 },
-        { cx: inner.x + inner.w - bw / 2, cy: inner.y + bh / 2, pref: 1.7 },
-        { cx: inner.x + inner.w / 2, cy: bottom, pref: 3.2 },
-      ];
+      const cands = [];
+      const add = (cx, cy) => cands.push({
+        cx: clampN(cx, inner.x + bw / 2, inner.x + inner.w - bw / 2),
+        cy: clampN(cy, inner.y + bh / 2, inner.y + inner.h - bh / 2),
+      });
+      if (side) {
+        add(zone.x + bw / 2, inner.y + bh / 2);
+        add(zone.x + zone.w - bw / 2, inner.y + bh / 2);
+        add(zone.x + bw / 2, inner.y + inner.h - bh / 2);
+        add(zone.x + zone.w - bw / 2, inner.y + inner.h - bh / 2);
+        add(zone.x + zone.w / 2, inner.y + bh / 2);
+      } else {
+        add(inner.x + bw / 2, inner.y + bh / 2);
+        add(inner.x + inner.w - bw / 2, inner.y + bh / 2);
+        add(inner.x + inner.w / 2, inner.y + bh / 2);
+      }
 
       let pick = null;
-      for (const c of cands) {
+      cands.forEach((c) => {
         const box = { x: c.cx - bw / 2, y: c.cy - bh / 2, w: bw, h: bh };
-        if (box.x < inner.x - 1 || box.y < inner.y - 1 ||
-            box.x + box.w > inner.x + inner.w + 1 || box.y + box.h > inner.y + inner.h + 1) continue;
         let overlap = 0;
         for (const o of occupied) overlap += overlapArea(box, o);
-        const score = (overlap / (bw * bh)) * 100 + c.pref + (i * 0.4);
+        let score = (overlap / (bw * bh)) * 130;
+        if (anchor) {
+          if (contains(box, anchor, size * 0.45)) score += 55;          // 别糊住说话人的脸
+          score += (Math.abs(c.cx - anchor.x) / inner.w) * 8;           // 贴着说话人那一侧
+        } else {
+          score += (c.cy - inner.y) / inner.h * 3;
+        }
         if (!pick || score < pick.score) pick = { ...c, box, score, overlap };
-      }
+      });
       if (!pick) continue;
 
-      const ratio = pick.overlap / (bw * bh);
-      const cand = { ...pick, size, lines, bw, bh, ratio };
-      if (!best || cand.ratio < best.ratio) best = cand;
-      if (ratio <= 0.06) { ok = cand; break; }
+      const cand = { ...pick, size, lines, bw, bh, anchor };
+      if (!fallback) fallback = cand;
+      if (box0.bw > inner.w * 0.94 || box0.bh > inner.h * 0.9) continue;
+      if (!best || cand.score < best.score) best = cand;
+      if (cand.score < 20) break;                                        // 已经够干净就不必再缩
     }
 
-    if (!ok) { needBand = true; return; }
-    occupied.push(ok.box);
-    greedyOverlap += ok.overlap;
-    greedy.push({
-      ...e, type, size: ok.size, lines: ok.lines,
-      bw: ok.bw, bh: ok.bh, cx: ok.cx, cy: ok.cy, box: ok.box, cell,
+    const pick = best || fallback;
+    if (!pick) return;
+    occupied.push(pick.box);
+    out.push({
+      ...e, type, size: pick.size, lines: pick.lines,
+      bw: pick.bw, bh: pick.bh, cx: pick.cx, cy: pick.cy, box: pick.box, cell,
+      tail: isNarr || e.offscreen ? null : pick.anchor,
     });
   });
-
-  // 挤在一起看不清 → 改成上下分带，保证每句话都读得出来
-  if (needBand || greedyOverlap > area * 0.05) return bandLayout(ctx, cell, inner, ordered, baseFont);
-  return greedy;
+  return out;
 }
 
 /** 兜底排版：按条数竖向分带，两侧交错 */
@@ -292,12 +309,14 @@ function drawBubble(ctx, b, { ink = '#241f1a', fill = '#fffdf6', inkW = 3, rng }
     ctx.fill();
     ctx.stroke();
     // 小气泡串
-    const dir = cy > b.cell.y + b.cell.h / 2 ? -1 : 1;
-    for (let i = 1; i <= 2; i++) {
-      const r = (rx * 0.16) / i + 2;
-      const px = cx + rx * 0.15 * i * (i % 2 ? -1 : 1) * -1;
-      const py = cy + dir * (ry + i * (rx * 0.17));
-      ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    if (b.tail) {
+      const dir = cy > b.cell.y + b.cell.h / 2 ? -1 : 1;
+      for (let i = 1; i <= 2; i++) {
+        const r = (rx * 0.16) / i + 2;
+        const px = cx + rx * 0.15 * i * (i % 2 ? -1 : 1) * -1;
+        const py = cy + dir * (ry + i * (rx * 0.17));
+        ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
     }
   } else if (type === 'shout') {
     starburstPath(ctx, cx, cy, rx * 0.9, ry * 0.9, 13, rng);
@@ -307,19 +326,22 @@ function drawBubble(ctx, b, { ink = '#241f1a', fill = '#fffdf6', inkW = 3, rng }
     ellipsePath(ctx, cx, cy, rx, ry, rng, 2.2);
     ctx.fill();
     ctx.stroke();
-    // 尾巴：朝格子中心偏下
-    const ccx = b.cell.x + b.cell.w / 2, ccy = b.cell.y + b.cell.h * 0.78;
-    const ang = Math.atan2(ccy - cy, ccx - cx);
+    // 尾巴：指向说话人的脸；画外音（无 anchor）就不画尾巴
+    if (b.tail) {
+    const dist = Math.hypot(b.tail.x - cx, b.tail.y - cy);
+    const ang = Math.atan2(b.tail.y - cy, b.tail.x - cx);
     const bx = cx + Math.cos(ang) * rx * 0.92;
     const by = cy + Math.sin(ang) * ry * 0.92;
+    const tipLen = Math.min(size * 2.4, Math.max(size * 1.1, dist * 0.5));
     const spread = 0.28;
     ctx.beginPath();
     ctx.moveTo(bx + Math.cos(ang + Math.PI / 2) * size * 0.5, by + Math.sin(ang + Math.PI / 2) * size * 0.5);
-    ctx.lineTo(bx + Math.cos(ang) * size * 1.5, by + Math.sin(ang) * size * 1.5);
+    ctx.lineTo(bx + Math.cos(ang) * tipLen, by + Math.sin(ang) * tipLen);
     ctx.lineTo(bx + Math.cos(ang - Math.PI / 2 - spread) * size * 0.5, by + Math.sin(ang - Math.PI / 2 - spread) * size * 0.5);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
+    }
   }
 
   // 文字
@@ -493,7 +515,17 @@ export function renderPage({
     if (!panel) return;
 
     // 气泡：先画对白，最后画旁白（保证旁白可读）
-    const entries = (panel.dialogue || []).filter(d => d.text);
+    // 台词挂上说话人真实的头部坐标（看图定位得到），气泡与尾巴都按这个点走
+    const faces = panel.faces || {};
+    const entries = (panel.dialogue || []).filter(d => d.text).map((d) => {
+      const f = faces[d.speaker];
+      if (!f) return d;
+      return {
+        ...d,
+        side: f.x < 0.5 ? 'L' : 'R',
+        anchor: { x: rect.x + f.x * rect.w, y: rect.y + f.y * rect.h },
+      };
+    });
     if (entries.length) {
       const plan = planBubbles(ctx, rect, entries.filter(d => d.type !== 'sfx'), { baseFont: bubbleFont });
       plan.filter(b => b.type !== 'narration').forEach(b => drawBubble(ctx, b, { inkW: inkWidth, rng }));

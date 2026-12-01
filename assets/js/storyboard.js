@@ -17,7 +17,7 @@ export function buildSystemPrompt(style, density = 'normal') {
 【输出格式】只输出一个 JSON 对象，禁止 markdown 代码块，禁止任何解释文字：
 {
   "characters": [{"name":"","identity":"","appearance":""}],
-  "panels": [{"shot":"","scene":"","action":"","beat":"dialogue","importance":3,"dialogue":[{"type":"speech","speaker":"","text":""}]}]
+  "panels": [{"shot":"","scene":"","axis":"","stage":[{"name":"","side":"L"}],"action":"","beat":"dialogue","importance":3,"dialogue":[{"type":"speech","speaker":"","text":"","offscreen":false}]}]
 }
 
 【字段规则】
@@ -27,7 +27,17 @@ export function buildSystemPrompt(style, density = 'normal') {
 - beat：这一格的情节功能，只能选 dialogue(对话/交锋) / action(动作/追逐/打斗) / scene(环境空镜/交代) / emotion(情绪/特写/静止) / turn(反转/揭示/高潮)。它决定排版时自动匹配哪种宫格。
 - importance：1~5。5=整页大格（情绪爆发/动作高潮/关键反转）；4=半页大格（重要场面）；3=常规推进；1~2=小格过渡或细节特写。
 - dialogue：0~2 条。type 取 speech(对话) / thought(心声) / shout(喊叫) / narration(旁白) / sfx(拟声，如"砰——""哗啦")。speaker 用角色名，旁白填"旁白"。单条 ≤30 字，口语化，可精简但不得改意。
-- characters：本段出现的角色。appearance 必须是可画的固定特征（年龄、发型发色、瞳色、体型、服装、标志物/伤疤），一次写死，后续绘制要靠它保持一致性；identity 写身份。
+- characters：本段出现的角色。appearance 必须是可画的固定特征，**第一项必须写清性别与年龄段**（例：六十多岁的男性老人），再接发型发色、瞳色、体型、服装、标志物/伤疤，一次写死，后续绘制要靠它保持一致性；identity 写身份。
+- stage：这一格里**真正出现在画面中**的人，以及他在观众眼里的左右位置。side 只填 L / C / R（L=画面左三分之一，C=正中，R=画面右三分之一）。单人构图填一个人即可，空镜填 []。
+- axis：轴线编号。同一场戏、同一组人物、镜头没有跨过人物连线时，写同一个字符串（例："巷口·门外"）。一旦换场、换机位到对面、或新场面，换一个新的字符串。
+- dialogue[].offscreen：说话人**不在本格画面里**（画外音、电话、门后的人）时填 true，否则 false。
+
+【站位与轴线硬规则，违反就会越轴穿帮】
+1. 同一个 axis 里，同一个人物的 side 必须**一路不变**：上一格苏晚在 L、老人在 R，这一格（同 axis）仍然是 L 和 R。
+2. 不许在相邻两格里把两个人物的左右对调。确实需要"反打"时，中间插一格中性机位（两人正面并排、都不在三分之一线上，side 写 C），并且这一格换成新的 axis。
+3. 两人同格时，一个人 L 另一个就必须是 R，禁止把两个人都写成 L。
+4. 单人特写：说话的人给 C 或 L/R，但必须和该 axis 里他固定的那一边一致（他在 L 就一直 L）。
+5. 说话人不在画面里，把该条 dialogue 标 offscreen:true，不要硬把人塞进 stage。
 
 【分镜原则】
 1. 严格按原文顺序，不遗漏情节，不新增剧情，不改人名。
@@ -74,12 +84,24 @@ function normalizePanel(raw, index) {
       type: ['speech', 'thought', 'shout', 'narration', 'sfx'].includes(d.type) ? d.type : 'speech',
       speaker: String(d.speaker || d.name || '').trim() || '旁白',
       text: String(d.text || d.line || '').trim().slice(0, 60),
+      offscreen: !!d.offscreen,
+      side: '',
     }))
     .filter(d => d.text);
+  const stage = (Array.isArray(raw?.stage) ? raw.stage : [])
+    .map(x => ({
+      name: String(x?.name || x?.who || '').trim(),
+      side: /^(l|left|左)/i.test(String(x?.side || '')) ? 'L'
+        : /^(r|right|右)/i.test(String(x?.side || '')) ? 'R' : 'C',
+    }))
+    .filter(x => x.name)
+    .slice(0, 4);
   return {
     id: uid('pn'),
     index,
     shot,
+    axis: String(raw?.axis || raw?.axisKey || '').trim().slice(0, 24),
+    stage,
     scene: String(raw?.scene || raw?.location || '').trim().slice(0, 40),
     action: String(raw?.action || raw?.desc || raw?.description || '').trim(),
     importance: imp,
@@ -157,7 +179,53 @@ export async function splitStoryboard({ cfg, text, style, density = 'normal', ch
   }
 
   panels = panels.map((p, i) => ({ ...p, index: i + 1 }));
+  applyAxis(panels);
   return { characters: chars, panels };
+}
+
+/**
+ * 轴线校准：同一条轴线内人物左右站位锁死；两人撞到同一边时把后来的挪开。
+ * 台词顺手挂上说话人所在的 side，渲染时气泡才有正确的尾巴方向。
+ */
+export function applyAxis(panels) {
+  const mem = new Map();          // axis -> Map(name -> side)
+  let lastAxis = '';
+  let lastTable = new Map();      // 上一格的站位，用来跨轴也尽量不翻面
+  panels.forEach((p) => {
+    const key = p.axis || lastAxis || `axis-${p.index}`;
+    if (!p.axis) p.axis = key;
+    if (!p.stage || !p.stage.length) {
+      // 有台词没站位：按说话人顺序补一个，避免气泡没有方向
+      const names = [...new Set((p.dialogue || []).map(d => d.speaker).filter(n => n && n !== '旁白'))];
+      if (names.length) p.stage = names.slice(0, 3).map((n, i) => ({ name: n, side: names.length === 1 ? 'C' : (i % 2 ? 'R' : 'L') }));
+    }
+    const table = mem.get(key) || new Map();
+    // 换轴但人还是这两个人（中间没有中性机位）→ 沿用上一格的左右，别突然翻面
+    if (!mem.has(key)) {
+      lastTable.forEach((sd, n) => {
+        if (sd !== 'C' && p.stage.some(x => x.name === n) && !table.has(n)) table.set(n, sd);
+      });
+    }
+    const used = new Set();
+    p.stage.forEach((s) => {
+      if (table.has(s.name)) s.side = table.get(s.name);
+      if (s.side !== 'C' && used.has(s.side)) s.side = s.side === 'L' ? 'R' : 'L';
+      if (s.side !== 'C') used.add(s.side);
+    });
+    p.stage.forEach((s) => { if (!table.has(s.name)) table.set(s.name, s.side); });
+    // 两人一边一个才稳定；只有一个 C 时保留
+    mem.set(key, table);
+    lastTable = table;
+    lastAxis = key;
+
+    (p.dialogue || []).forEach((d) => {
+      if (d.type === 'narration' || d.type === 'sfx') { d.side = ''; return; }
+      const hit = p.stage.find(s => s.name === d.speaker);
+      d.side = hit ? hit.side : '';
+      if (!hit && p.stage.length) d.offscreen = true;
+    });
+  });
+  return panels;
 }
 
 /* ============================================================
@@ -212,16 +280,25 @@ export function demoStoryboard({ text, density = 'normal' }) {
   const sceneWords = /[^，。；！？\s]{2,10}?(?:里|中|上|下|前|后|口|边|外|内|处)/;
   const panels = [];
 
-  const pushPanel = (opts) => panels.push({
-    id: uid('pn'),
-    index: panels.length + 1,
-    shot: opts.shot || shotCycle[panels.length % shotCycle.length],
-    scene: opts.scene || '未标注场景',
-    action: opts.action,
-    importance: opts.importance || 3,
-    dialogue: opts.dialogue || [],
-    img: '', status: 'idle', error: '',
-  });
+  const pushPanel = (opts) => {
+    const dlg = opts.dialogue || [];
+    const spk = [...new Set(dlg.map(d => d.speaker).filter(n => n && n !== '旁白' && n !== '音效'))];
+    const stage = opts.stage || (spk.length
+      ? [{ name: spk[0], side: 'L' }, ...(spk[1] ? [{ name: spk[1], side: 'R' }] : [])]
+      : []);
+    panels.push({
+      id: uid('pn'),
+      index: panels.length + 1,
+      shot: opts.shot || shotCycle[panels.length % shotCycle.length],
+      scene: opts.scene || '未标注场景',
+      axis: opts.axis || opts.scene || '未标注场景',
+      stage,
+      action: opts.action,
+      importance: opts.importance || 3,
+      dialogue: dlg,
+      img: '', status: 'idle', error: '',
+    });
+  };
 
   if (heading) {
     pushPanel({
@@ -265,6 +342,7 @@ export function demoStoryboard({ text, density = 'normal' }) {
     });
   });
 
+  applyAxis(panels);
   return { characters: charList, panels };
 }
 

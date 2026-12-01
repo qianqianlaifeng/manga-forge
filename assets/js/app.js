@@ -6,10 +6,10 @@ import {
   STYLES, BEATS, DEFAULT_CFG, PRESETS, STORAGE, LS, uid, clamp, sleep,
   TEXT_MODEL_HINTS, IMAGE_MODEL_HINTS,
 } from './config.js';
-import { normalizeBase, listModels, genImage, imageToDataURL, pickSize } from './api.js';
+import { normalizeBase, listModels, genImage, imageToDataURL, pickSize, locateFaces } from './api.js';
 import { autoLayout, candidatesFor, byId, cellAspect } from './layout.js';
 import { renderPage, pageToBlob } from './render.js';
-import { splitStoryboard, demoStoryboard, sheetToCSV, chunkText } from './storyboard.js';
+import { splitStoryboard, demoStoryboard, sheetToCSV, chunkText, applyAxis } from './storyboard.js';
 import { makeZip, blobToU8 } from './zip.js';
 import { makeDemoImage } from './demo.js';
 import { putImage, getImage, delImage } from './store.js';
@@ -391,6 +391,7 @@ function renderPanels() {
           </select>
           <span class="tagchiplike imp">重要度 ${panel.importance}</span>
           <span class="tagchiplike">${panel.scene || '未标场景'}</span>
+          ${(panel.stage || []).length ? `<span class="tagchiplike stage-chip" title="画面站位，出图按这个定左右">站位 ${(panel.stage || []).map(x => `${x.name}·${x.side}`).join(' ')}</span>` : ''}
           <div class="panel-acts">
             <button class="icon-btn" data-act="regen" title="重画这一格">↻</button>
             <button class="icon-btn" data-act="up" title="上移">↑</button>
@@ -519,15 +520,25 @@ function buildImagePrompt(panel, aspect = 1) {
   const shape = aspect > 1.35 ? '横长画幅，左右留出环境' : aspect < 0.72 ? '竖长画幅，上下留出空间' : '近方形画幅，主体居中偏上';
   const beat = BEAT_DIRECTION[panel.beat] || BEAT_DIRECTION.emotion;
 
+  // 站位：左边的人在左三分之一，右边的人在右三分之一，两人视线相对，不许对调
+  const stageLine = (panel.stage || []).filter(x => x.name).map((x) => {
+    const pos = x.side === 'L' ? '画面左侧三分之一' : x.side === 'R' ? '画面右侧三分之一' : '画面正中';
+    return `${x.name}站在${pos}`;
+  }).join('；');
+  const facing = (panel.stage || []).length >= 2
+    ? '；两人面对面、视线相交，左边的人朝右看，右边的人朝左看'
+    : '';
+
   return [
     style.prefix,
     `【镜头】${panel.shot || '中景'}，单幅完整画面，${shape}`,
     panel.scene ? `【场景】${panel.scene}` : '',
     panel.action ? `【画面】${panel.action}` : '',
     `【表演】${beat}`,
+    stageLine ? `【站位，不可对调】${stageLine}${facing}。左右关系与上一格保持一致，不得越轴` : '',
     cast.length ? `【人物设定，必须与描述严格一致】${cast.join('；')}` : '',
     '【构图】主体清晰，前中后景分层，光影方向统一，画面有电影分镜的呼吸感；背景必须画满到画幅四边，不留空白纸面；下方或角落留一点干净区域，方便后期放气泡',
-    '【禁止】画面内任何文字、对白气泡、边框、分格线、水印、签名',
+    '【禁止】画面内任何文字、对白气泡、边框、分格线、水印、签名；禁止左右站位对调、禁止越轴、禁止同一人出现两次、禁止多余的路人',
   ].filter(Boolean).join('\n');
 }
 
@@ -574,6 +585,15 @@ async function generateOne(panelId, manual = false) {
       panel.remoteUrl = res.url || '';
       panel.hasImg = true;
       await putImage(panel.id, dataUrl);
+      // 看一次图，把每个人的头在哪记下来——气泡尾巴要按真实位置指过去
+      if (panel.stage?.length) {
+        try {
+          panel.faces = await locateFaces(cfg, dataUrl, panel.stage.map(x => x.name), { signal: state.abort?.signal });
+        } catch (e) {
+          console.warn('定位失败，退回按站位估算', panel.index, e.message);
+          panel.faces = {};
+        }
+      }
     }
     panel.status = 'done';
     panel.error = '';
