@@ -122,6 +122,29 @@ function fitText(ctx, text, maxW, baseSize, maxLines = 5) {
   return { size, lines };
 }
 
+function measureLines(ctx, lines, size) {
+  ctx.font = `${size}px ${HAND_FONT}`;
+  const textW = Math.max(...lines.map(l => ctx.measureText(l).width));
+  const lineH = size * 1.34;
+  const blockH = (lines.length - 1) * lineH + size * 1.06;
+  return { textW, lineH, blockH };
+}
+
+/** 按文字块反推气泡尺寸：椭圆/爆炸框的弧线会吃掉边角，必须留够内缩 */
+function bubbleBox(type, textW, blockH, size) {
+  if (type === 'narration') {
+    return { bw: textW + size * 1.0, bh: blockH + size * 0.72 };
+  }
+  const halfW = textW / 2 + size * 0.34;
+  const halfH = blockH / 2 + size * 0.26;
+  const ry = halfH * (type === 'shout' ? 1.62 : type === 'thought' ? 1.5 : 1.44);
+  const k = Math.sqrt(Math.max(0.25, 1 - Math.pow(halfH / ry, 2)));
+  let rx = halfW / k;
+  if (type === 'shout') rx *= 1.12;
+  if (type === 'thought') rx *= 1.06;
+  return { bw: rx * 2, bh: ry * 2 };
+}
+
 /**
  * 在格子内排布气泡：先放旁白，再放对白；挤不下就缩字号重试。
  */
@@ -158,26 +181,30 @@ function planBubbles(ctx, cell, entries, { baseFont = 24 } = {}) {
 
     for (const scale of [1, 0.9, 0.8, 0.72]) {
       const fs = Math.max(10, baseFont * scale);
-      const maxTextW = Math.min(inner.w * 0.74, inner.w - fs * 1.6);
+      const maxTextW = Math.min(inner.w * (isNarr ? 0.8 : 0.68), inner.w - fs * 1.9);
       const fit = fitText(ctx, e.text, maxTextW, fs, 4);
       const size = fit.size;
       const lines = fit.lines;
-      ctx.font = `${size}px ${HAND_FONT}`;
-      const textW = Math.max(...lines.map(l => ctx.measureText(l).width));
+      const { textW, blockH } = measureLines(ctx, lines, size);
+      const bx = bubbleBox(type, textW, blockH, size);
+      // 气泡吃不下这段文字就换个更小的字号重来，绝不硬压
+      // 留出一圈安全边，爆炸框的尖角不许顶到画格边上
+      if (bx.bw > inner.w * 0.86 || bx.bh > inner.h * 0.80) continue;
+      const bw = bx.bw;
+      const bh = bx.bh;
 
-      const lineH = size * 1.34;
-      const bPadX = size * (isNarr ? 0.5 : 0.78);
-      const bPadY = size * (isNarr ? 0.4 : 0.6);
-      const bw = Math.min(inner.w, textW + bPadX * 2);
-      const bh = Math.min(inner.h, lines.length * lineH + bPadY * 2);
-
-      const cands = [
-        { cx: inner.x + bw / 2, cy: inner.y + bh / 2, pref: isNarr ? 0 : 1 },
-        { cx: inner.x + inner.w - bw / 2, cy: inner.y + bh / 2, pref: isNarr ? 2 : 0 },
-        { cx: inner.x + bw / 2, cy: inner.y + inner.h - bh / 2, pref: 4 },
-        { cx: inner.x + inner.w - bw / 2, cy: inner.y + inner.h - bh / 2, pref: 3 },
-        { cx: inner.x + inner.w / 2, cy: inner.y + bh / 2, pref: 6 },
-        { cx: inner.x + inner.w / 2, cy: inner.y + inner.h - bh / 2, pref: 7 },
+      const bottom = inner.y + inner.h - bh / 2;
+      const cands = isNarr ? [
+        { cx: inner.x + bw / 2, cy: inner.y + bh / 2, pref: 0 },
+        { cx: inner.x + inner.w - bw / 2, cy: inner.y + bh / 2, pref: 0.5 },
+        { cx: inner.x + inner.w / 2, cy: inner.y + bh / 2, pref: 2.2 },
+        { cx: inner.x + bw / 2, cy: bottom, pref: 3 },
+      ] : [
+        { cx: inner.x + bw / 2, cy: bottom, pref: 0 },
+        { cx: inner.x + inner.w - bw / 2, cy: bottom, pref: 0.4 },
+        { cx: inner.x + bw / 2, cy: inner.y + bh / 2, pref: 1.3 },
+        { cx: inner.x + inner.w - bw / 2, cy: inner.y + bh / 2, pref: 1.7 },
+        { cx: inner.x + inner.w / 2, cy: bottom, pref: 3.2 },
       ];
 
       let pick = null;
@@ -232,12 +259,10 @@ function bandLayout(ctx, cell, inner, entries, baseFont) {
       const bh = lines.length * size * 1.34 + size * (isNarr ? 0.8 : 1.2);
       if (bh <= band.h * 0.94 && lines.length <= 6) break;
     }
-    ctx.font = `${size}px ${HAND_FONT}`;
-    const textW = Math.max(...lines.map(l => ctx.measureText(l).width));
-    const bPadX = size * (isNarr ? 0.5 : 0.78);
-    const bPadY = size * (isNarr ? 0.4 : 0.6);
-    const bw = Math.min(inner.w, textW + bPadX * 2);
-    const bh = Math.min(band.h, lines.length * size * 1.34 + bPadY * 2);
+    const { textW, blockH } = measureLines(ctx, lines, size);
+    const bx = bubbleBox(type, textW, blockH, size);
+    const bw = Math.min(inner.w, bx.bw);
+    const bh = Math.min(band.h, bx.bh);
     const left = isNarr ? true : i % 2 === 0;
     const x = left ? inner.x : inner.x + inner.w - bw;
     const y = band.y + (band.h - bh) / 2;
@@ -275,7 +300,7 @@ function drawBubble(ctx, b, { ink = '#241f1a', fill = '#fffdf6', inkW = 3, rng }
       ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     }
   } else if (type === 'shout') {
-    starburstPath(ctx, cx, cy, rx, ry, 13, rng);
+    starburstPath(ctx, cx, cy, rx * 0.9, ry * 0.9, 13, rng);
     ctx.fill();
     ctx.stroke();
   } else {
@@ -329,9 +354,9 @@ function drawNarration(ctx, b, { ink = '#241f1a', inkW = 3, rng }) {
 }
 
 function drawSfx(ctx, entry, cell, { ink = '#241f1a', inkW = 3, rng }) {
-  const text = (entry.text || '').slice(0, 8);
+  const text = (entry.text || '').replace(/[.．…。]{2,}/g, '').trim().slice(0, 4);
   if (!text) return;
-  const size = Math.min(cell.h * 0.16, (cell.w * 0.82) / Math.max(3, text.length));
+  const size = Math.min(cell.w * 0.19, cell.h * 0.11, 128, (cell.w * 0.5) / Math.max(3, text.length) * 1.6);
   const x = cell.x + cell.w * 0.7 + (rng() - .5) * cell.w * 0.06;
   const y = cell.y + cell.h * 0.72 + (rng() - .5) * cell.h * 0.05;
   ctx.save();
@@ -340,15 +365,12 @@ function drawSfx(ctx, entry, cell, { ink = '#241f1a', inkW = 3, rng }) {
   ctx.clip();
   ctx.translate(x, y);
   ctx.rotate(-0.11 + rng() * 0.05);
-  ctx.font = `900 ${size}px ${HAND_FONT}`;
+  ctx.font = `${size}px ${HAND_FONT}`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.lineJoin = 'round';
-  ctx.lineWidth = size * 0.3;
-  ctx.strokeStyle = '#fffdf6';
-  ctx.strokeText(text, 0, 0);
-  ctx.lineWidth = size * 0.09;
-  ctx.strokeStyle = ink;
+  ctx.lineWidth = size * 0.26;
+  ctx.strokeStyle = 'rgba(255,253,246,.92)';
   ctx.strokeText(text, 0, 0);
   ctx.fillStyle = ink;
   ctx.fillText(text, 0, 0);
