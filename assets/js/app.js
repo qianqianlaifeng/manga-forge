@@ -1,0 +1,998 @@
+/* ============================================================
+   app.js —— 交互编排
+   ============================================================ */
+
+import {
+  STYLES, DEFAULT_CFG, PRESETS, STORAGE, LS, uid, clamp, sleep,
+  TEXT_MODEL_HINTS, IMAGE_MODEL_HINTS,
+} from './config.js';
+import { normalizeBase, listModels, genImage, imageToDataURL, pickSize } from './api.js';
+import { autoLayout, candidatesFor, byId, cellAspect } from './layout.js';
+import { renderPage, pageToBlob } from './render.js';
+import { splitStoryboard, demoStoryboard, sheetToCSV, chunkText } from './storyboard.js';
+import { makeZip, blobToU8 } from './zip.js';
+import { makeDemoImage } from './demo.js';
+
+/* ---------------- 状态 ---------------- */
+
+const state = {
+  cfg: { ...DEFAULT_CFG, ...LS.get(STORAGE.cfg, {}) },
+  project: LS.get(STORAGE.project, null),
+  imgCache: new Map(),
+  thumbs: new Map(),
+  step: 1,
+  zoom: 1,
+  activePage: 0,
+  busy: false,
+  abort: null,
+  lastError: '',
+};
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+
+/* ---------------- 工具 ---------------- */
+
+function toast(msg, type = '') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => {
+    el.style.transition = 'opacity .3s, transform .3s';
+    el.style.opacity = '0';
+    el.style.transform = 'translateY(8px)';
+    setTimeout(() => el.remove(), 320);
+  }, type === 'err' ? 6000 : 3200);
+}
+
+function download(blob, filename) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+
+const safeName = (s) => (s || '未命名').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
+
+function styleOf(id) {
+  return STYLES.find(s => s.id === id) || STYLES[0];
+}
+
+function ensureProject() {
+  if (!state.project) {
+    state.project = {
+      title: '', sourceType: 'novel', text: '', styleId: 'manga_bw',
+      format: 'page', density: 'normal', lang: 'zh',
+      characters: [], panels: [], pages: [], updatedAt: Date.now(),
+    };
+  }
+  return state.project;
+}
+
+let saveTimer = null;
+function persistProject() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const p = state.project;
+    if (!p) return;
+    try {
+      LS.set(STORAGE.project, { ...p, updatedAt: Date.now() });
+    } catch {
+      // 图片太多超出配额：去掉图像再存
+      const slim = { ...p, panels: p.panels.map(x => ({ ...x, img: '' })) };
+      try { LS.set(STORAGE.project, { ...slim, updatedAt: Date.now() }); } catch {}
+    }
+  }, 700);
+}
+
+/* ---------------- 图片缓存 ---------------- */
+
+function imageEl(panel) {
+  if (!panel.img) return null;
+  const rec = state.imgCache.get(panel.id);
+  if (rec && rec.src === panel.img) return rec.el;
+  const el = new Image();
+  el.decoding = 'async';
+  el.onload = () => scheduleRepaint();
+  el.src = panel.img;
+  state.imgCache.set(panel.id, { src: panel.img, el });
+  return el;
+}
+
+/* ---------------- 页面渲染 ---------------- */
+
+let rafId = 0;
+function scheduleRepaint() {
+  if (rafId) return;
+  rafId = requestAnimationFrame(() => { rafId = 0; repaint(); });
+}
+
+function repaint() {
+  const host = $('#pagesHost');
+  const empty = $('#emptyPaper');
+  const p = state.project;
+  const hasPages = p && p.pages && p.pages.length && p.panels.length;
+
+  if (!hasPages) {
+    host.innerHTML = '';
+    empty.style.display = 'flex';
+    $('#canvasLabel').textContent = '页面预览';
+    return;
+  }
+  empty.style.display = 'none';
+
+  const map = new Map(p.panels.map(x => [x.id, x]));
+  const style = styleOf(p.styleId);
+  const images = new Map();
+  p.panels.forEach(x => { const el = imageEl(x); if (el) images.set(x.id, el); });
+
+  const frag = document.createDocumentFragment();
+  p.pages.forEach((page, i) => {
+    const pagePanels = page.panelIds.map(id => map.get(id)).filter(Boolean);
+    const cv = renderPage({
+      page, panels: pagePanels, images,
+      width: 960,
+      bubbleFont: Number($('#rngBubble')?.value || 24) * 1.6,
+      inkWidth: Number($('#selInk')?.value || 3.6) * 1.55,
+      bw: style.bw,
+      pageNo: i + 1,
+    });
+    cv.style.width = Math.round(560 * state.zoom) + 'px';
+    const card = document.createElement('div');
+    card.className = 'page-card';
+    card.dataset.page = i;
+    card.appendChild(cv);
+    const num = document.createElement('div');
+    num.className = 'pnum';
+    num.textContent = `第 ${i + 1} 页 · ${page.name || ''} · ${pagePanels.length} 格`;
+    card.appendChild(num);
+    if (i === state.activePage) card.style.outline = '3px solid rgba(209,80,60,.55)';
+    frag.appendChild(card);
+  });
+  host.innerHTML = '';
+  host.appendChild(frag);
+  $('#canvasLabel').textContent = `${p.pages.length} 页 · ${p.panels.length} 格`;
+}
+
+/* ---------------- 步骤 ---------------- */
+
+function setStep(n) {
+  state.step = n;
+  $$('.step').forEach(b => b.classList.toggle('is-active', Number(b.dataset.step) === n));
+  $$('.view').forEach(v => v.classList.toggle('is-active', Number(v.dataset.view) === n));
+  if (n === 2) { renderChars(); renderPanels(); }
+  if (n === 3) updateThumbs();
+  if (n === 4) renderPagesEditor();
+  if (n >= 2) scheduleRepaint();
+}
+
+/* ---------------- 文稿 ---------------- */
+
+function updateTextMeta() {
+  const t = $('#inpText').value;
+  const per1k = { lite: 7, normal: 10, dense: 15 }[$('#selDensity').value] || 10;
+  $('#textCount').textContent = `${t.replace(/\s/g, '').length} 字`;
+  $('#panelEstimate').textContent = `预计 ${Math.max(0, Math.round(t.replace(/\s/g, '').length / 1000 * per1k))} 格`;
+}
+
+function renderStyleGrid() {
+  const host = $('#styleGrid');
+  const cur = state.project?.styleId || 'manga_bw';
+  host.innerHTML = '';
+  STYLES.forEach(s => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'style-card' + (s.id === cur ? ' is-active' : '');
+    b.dataset.style = s.id;
+    b.innerHTML = `<div class="swatch" style="background:${s.swatch};"></div><b>${s.name}</b><small>${s.note}</small>`;
+    b.onclick = () => {
+      ensureProject().styleId = s.id;
+      $$('.style-card', host).forEach(x => x.classList.toggle('is-active', x.dataset.style === s.id));
+      persistProject();
+      scheduleRepaint();
+    };
+    host.appendChild(b);
+  });
+}
+
+/* ---------------- 拆分镜 ---------------- */
+
+async function doSplit(auto = false) {
+  if (state.busy) return;
+  const text = $('#inpText').value.trim();
+  if (text.length < 20) { toast('至少给一段像样的文字（20 字以上）', 'err'); return; }
+
+  const p = ensureProject();
+  p.title = $('#inpTitle').value.trim() || '未命名作品';
+  p.sourceType = $('#selSourceType').value;
+  p.text = text;
+  p.styleId = p.styleId || 'manga_bw';
+  p.format = $('#segFormat .is-active')?.dataset.format || 'page';
+  p.density = $('#selDensity').value;
+  p.lang = $('#selLang').value;
+
+  const cfg = state.cfg;
+  const willDemo = demoActive();
+
+  const btn = $('#btnSplit');
+  const old = btn.innerHTML;
+  btn.disabled = true;
+  state.busy = true;
+  state.abort = new AbortController();
+  btn.innerHTML = '<span class="spin"></span> 正在拆分镜…';
+  let done = false;
+
+  try {
+    let result;
+    if (willDemo) {
+      if (!cfg.demo) toast('没检测到密钥，先用演示模式跑一遍流程');
+      btn.innerHTML = '<span class="spin"></span> 演示拆镜中…';
+      await sleep(350);
+      result = demoStoryboard({ text, density: p.density });
+    } else {
+      const chunks = chunkText(text, { lite: 2200, normal: 1800, dense: 1500 }[p.density] || 1800);
+      result = await splitStoryboard({
+        cfg, text, style: styleOf(p.styleId), density: p.density,
+        characters: [], signal: state.abort.signal,
+        onProgress: ({ current, total }) => {
+          btn.innerHTML = `<span class="spin"></span> 拆镜中 ${current}/${total} 段…`;
+        },
+      });
+      if (chunks.length > 1) toast(`长文分 ${chunks.length} 段处理，已自动合并`);
+    }
+
+    p.characters = result.characters;
+    p.panels = result.panels;
+    p.pages = autoLayout(p.panels, { format: p.format });
+    state.imgCache.clear();
+    persistProject();
+    toast(`拆好了 ${p.panels.length} 格，排成 ${p.pages.length} 页`, 'ok');
+    setStep(2);
+    done = true;
+  } catch (e) {
+    console.error(e);
+    toast('拆分镜失败：' + friendlyApiError(e.message || e), 'err');
+  } finally {
+    state.busy = false;
+    btn.disabled = false;
+    btn.innerHTML = old;
+  }
+
+  if (done && auto) {
+    setStep(3);
+    await generateAll();
+    setStep(4);
+  }
+}
+
+/* ---------------- 角色 ---------------- */
+
+function renderChars() {
+  const host = $('#chars');
+  const p = state.project;
+  host.innerHTML = '';
+  if (!p || !p.characters.length) {
+    host.innerHTML = '<p class="hint tiny" style="text-align:left;">还没有角色卡。拆完分镜后会自动生成，可在下方编辑外观以保证画面一致。</p>';
+    return;
+  }
+  p.characters.forEach(c => {
+    const d = document.createElement('div');
+    d.className = 'char-card';
+    d.innerHTML = `
+      <p class="cname">${c.name} <span class="crole">${c.identity || ''}</span></p>
+      <textarea data-char="${c.id}" placeholder="外观锚定：年龄 / 发型发色 / 瞳色 / 服装 / 标志物">${c.appearance || ''}</textarea>`;
+    host.appendChild(d);
+  });
+  host.oninput = (e) => {
+    const id = e.target.dataset.char;
+    if (!id) return;
+    const c = p.characters.find(x => x.id === id);
+    if (c) { c.appearance = e.target.value; persistProject(); }
+  };
+}
+
+/* ---------------- 分镜表 ---------------- */
+
+const TYPE_LABEL = { speech: '对话', thought: '心声', shout: '喊叫', narration: '旁白', sfx: '拟声' };
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/** 演示模式判定：手动开启 / 没有密钥 / 本次会话已自动降级 */
+function demoActive() {
+  return state.cfg.demo || !state.cfg.key || state.forceDemo;
+}
+
+/** 把接口报错翻译成人话 */
+function friendlyApiError(msg) {
+  const m = String(msg || '');
+  if (/401|invalid_api_key|API Key 无效/i.test(m)) return '密钥无效或过期，去「⚙ 接口」核对一下（商城购买的 key 通常是 sk- 开头）';
+  if (/404|model|模型/i.test(m)) return '模型名可能不对，点「⚙ 接口 → 拉取模型列表」挑一个你账号能用的\n原始信息：' + m.slice(0, 120);
+  if (/403/.test(m)) return '没有这个模型的权限，换一个模型试试\n原始信息：' + m.slice(0, 120);
+  if (/429|rate/i.test(m)) return '请求太密集被限流了，把「并发出图数」调到 1 再试';
+  if (/Failed to fetch|NetworkError|load failed/i.test(m)) return '请求发不出去：检查网络，或确认接口地址是 https 且允许跨域（本站直连浏览器）';
+  return m;
+}
+
+function renderPanels() {
+  const p = state.project;
+  const host = $('#panels');
+  const list = p?.panels || [];
+  $('#panelCount').textContent = `${list.length} 格 / ${p?.pages?.length || 0} 页`;
+  host.innerHTML = '';
+
+  list.forEach((panel, i) => {
+    const row = document.createElement('div');
+    row.className = 'panel-row';
+    row.dataset.id = panel.id;
+    const dlg = (panel.dialogue || []).map((d, di) => `
+      <div class="dlg-line" data-di="${di}">
+        <select data-field="dlgtype" data-di="${di}">
+          ${Object.entries(TYPE_LABEL).map(([k, v]) => `<option value="${k}"${d.type === k ? ' selected' : ''}>${v}</option>`).join('')}
+        </select>
+        <input class="sp" data-field="dlgspeaker" data-di="${di}" value="${esc(d.speaker)}" placeholder="说话人" />
+        <input data-field="dlgtext" data-di="${di}" value="${esc(d.text)}" placeholder="台词" />
+        <button class="icon-btn" data-act="dlg-del" data-di="${di}" title="删除这句">×</button>
+      </div>`).join('');
+
+    row.innerHTML = `
+      <div class="idx">${panel.index}<i>${panel.shot || ''}</i></div>
+      <div class="panel-main">
+        <div class="panel-top">
+          <select data-field="shot" style="font-size:11.5px;padding:2px 18px 2px 6px;">
+            ${['大远景', '远景', '全景', '中景', '中近景', '近景', '特写', '大特写'].map(s => `<option value="${s}"${panel.shot === s ? ' selected' : ''}>${s}</option>`).join('')}
+          </select>
+          <span class="tagchiplike imp">重要度 ${panel.importance}</span>
+          <span class="tagchiplike">${panel.scene || '未标场景'}</span>
+          <div class="panel-acts">
+            <button class="icon-btn" data-act="regen" title="重画这一格">↻</button>
+            <button class="icon-btn" data-act="up" title="上移">↑</button>
+            <button class="icon-btn" data-act="down" title="下移">↓</button>
+            <button class="icon-btn" data-act="del" title="删除">×</button>
+          </div>
+        </div>
+        <textarea class="act" data-field="action" rows="2" placeholder="画面描述">${panel.action || ''}</textarea>
+        <div class="dlg">${dlg}</div>
+        <button class="link-doodle" data-act="dlg-add" style="margin-left:0;align-self:flex-start;">＋ 台词</button>
+      </div>`;
+    host.appendChild(row);
+  });
+
+  if (!list.length) {
+    host.innerHTML = '<p class="hint">还没有分镜。回第 1 步拆分镜，或点上方「＋ 加一格」手搓。';
+  }
+}
+
+function bindPanelEvents() {
+  const host = $('#panels');
+  const p = state.project;
+
+  host.addEventListener('input', (e) => {
+    const row = e.target.closest('.panel-row'); if (!row) return;
+    const panel = p.panels.find(x => x.id === row.dataset.id); if (!panel) return;
+    const field = e.target.dataset.field;
+    const di = Number(e.target.dataset.di);
+    if (field === 'action') { panel.action = e.target.value; persistProject(); }
+    if (field === 'dlgspeaker' && panel.dialogue?.[di]) { panel.dialogue[di].speaker = e.target.value; persistProject(); }
+    if (field === 'dlgtext' && panel.dialogue?.[di]) {
+      panel.dialogue[di].text = e.target.value; persistProject(); scheduleRepaint();
+    }
+  });
+
+  host.addEventListener('change', (e) => {
+    const row = e.target.closest('.panel-row'); if (!row) return;
+    const panel = p.panels.find(x => x.id === row.dataset.id); if (!panel) return;
+    const field = e.target.dataset.field;
+    const di = Number(e.target.dataset.di);
+    if (field === 'shot') {
+      panel.shot = e.target.value;
+      row.querySelector('.idx i').textContent = panel.shot;
+      persistProject(); scheduleRepaint();
+    }
+    if (field === 'dlgtype' && panel.dialogue[di]) {
+      panel.dialogue[di].type = e.target.value; persistProject(); scheduleRepaint();
+    }
+  });
+
+  host.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-act]'); if (!btn) return;
+    const row = btn.closest('.panel-row');
+    const panel = row && p.panels.find(x => x.id === row.dataset.id);
+    if (!panel) return;
+    const act = btn.dataset.act;
+    const di = Number(btn.dataset.di);
+
+    if (act === 'up' || act === 'down') {
+      const i = p.panels.indexOf(panel);
+      const j = act === 'up' ? i - 1 : i + 1;
+      if (j < 0 || j >= p.panels.length) return;
+      [p.panels[i], p.panels[j]] = [p.panels[j], p.panels[i]];
+      p.panels.forEach((x, k) => x.index = k + 1);
+      p.pages = autoLayout(p.panels, { format: p.format });
+      renderPanels(); persistProject(); scheduleRepaint();
+    }
+    if (act === 'del') {
+      p.panels = p.panels.filter(x => x.id !== panel.id);
+      p.panels.forEach((x, k) => x.index = k + 1);
+      p.pages = autoLayout(p.panels, { format: p.format });
+      renderPanels(); persistProject(); scheduleRepaint();
+    }
+    if (act === 'dlg-add') {
+      if (!panel.dialogue) panel.dialogue = [];
+      if (panel.dialogue.length >= 3) { toast('一格最多 3 条台词'); return; }
+      panel.dialogue.push({ type: 'speech', speaker: p.characters[0]?.name || '旁白', text: '新台词' });
+      renderPanels(); persistProject(); scheduleRepaint();
+    }
+    if (act === 'dlg-del') {
+      panel.dialogue.splice(di, 1);
+      renderPanels(); persistProject(); scheduleRepaint();
+    }
+    if (act === 'regen') {
+      generateOne(panel.id, true);
+    }
+  });
+}
+
+/* ---------------- 出画 ---------------- */
+
+function findCellOf(panelId) {
+  const p = state.project;
+  for (let i = 0; i < p.pages.length; i++) {
+    const page = p.pages[i];
+    const idx = page.panelIds.indexOf(panelId);
+    if (idx >= 0) return { page, index: i, cell: page.cells[idx] };
+  }
+  return null;
+}
+
+function buildImagePrompt(panel) {
+  const p = state.project;
+  const style = styleOf(p.styleId);
+  const speakers = new Set((panel.dialogue || []).map(d => d.speaker));
+  const focus = p.characters.filter(c => speakers.has(c.name));
+  const rest = p.characters.filter(c => !speakers.has(c.name)).slice(0, 2);
+  const cast = [...focus, ...rest].slice(0, 3)
+    .map(c => `${c.name}${c.identity ? `（${c.identity}）` : ''}：${c.appearance || '外观按剧情常规处理'}`);
+
+  return [
+    style.prefix,
+    `${panel.shot || '中景'}。${panel.scene ? panel.scene + '。' : ''}${panel.action || ''}`,
+    cast.length ? `人物设定，必须与描述严格一致：${cast.join('；')}` : '',
+    '单幅完整画面，构图饱满，人物结构准确，光影统一；画面内不要出现任何文字、对白气泡、边框或分格线；画面下方留一点空白给后期气泡',
+  ].filter(Boolean).join('\n');
+}
+
+async function generateOne(panelId, manual = false) {
+  const p = state.project;
+  const panel = p.panels.find(x => x.id === panelId);
+  if (!panel) return;
+  if (manual && state.busy) { toast('正在批量出画，先停一下'); return; }
+
+  panel.status = 'running';
+  updateThumb(panel);
+  scheduleRepaint();
+
+  const cfg = state.cfg;
+  try {
+    if (demoActive()) {
+      await sleep(260 + Math.random() * 220);
+      panel.img = makeDemoImage(panel, { bw: styleOf(p.styleId).bw });
+    } else {
+      if (!cfg.imageModel) throw new Error('还没选图像模型：去「⚙ 接口」点「拉取模型列表」挑一个');
+      const spot = findCellOf(panel.id);
+      const aspect = spot ? cellAspect(spot.cell, spot.page.ratio) : 1;
+      const size = pickSize(aspect, cfg.sizeMode);
+      const style = styleOf(p.styleId);
+      const res = await genImage(cfg, {
+        prompt: buildImagePrompt(panel),
+        negative: style.negative,
+        size,
+        signal: state.abort?.signal,
+      });
+      const dataUrl = await imageToDataURL(res.b64 || res.url, { proxy: cfg.proxy });
+      if (!dataUrl || dataUrl.length < 100) throw new Error('图片数据异常');
+      panel.img = dataUrl;
+    }
+    panel.status = 'done';
+    panel.error = '';
+  } catch (e) {
+    if (e.name === 'AbortError') { panel.status = 'idle'; }
+    else {
+      panel.status = 'fail';
+      panel.error = e.message || String(e);
+      console.warn('出画失败', panel.index, e);
+    }  }
+  updateThumb(panel);
+  persistProject();
+  scheduleRepaint();
+}
+
+async function generateAll(ids) {
+  if (state.busy) return;
+  const p = state.project;
+  const targets = ids || p.panels.map(x => x.id);
+  if (!targets.length) { toast('没有要画的格子'); return; }
+
+  state.busy = true;
+  state.abort = new AbortController();
+  const cfg = state.cfg;
+  const conc = clamp(Number(cfg.concurrency) || 2, 1, 4);
+  let done = 0, fail = 0;
+  const total = targets.length;
+  const fill = $('#genFill'), st = $('#genStatus'), ct = $('#genCount');
+  st.textContent = '出画中…';
+  $('#genNote').textContent = cfg.demo ? '演示模式：本地占位线稿，不消耗额度' : '';
+
+  const queue = [...targets];
+  const worker = async () => {
+    while (queue.length && !state.abort.signal.aborted) {
+      const id = queue.shift();
+      await generateOne(id);
+      const panel = p.panels.find(x => x.id === id);
+      panel?.status === 'done' ? done++ : fail++;
+      const pct = Math.round((done + fail) / total * 100);
+      fill.style.width = pct + '%';
+      ct.textContent = `${done + fail} / ${total}`;
+      if (fail) $('#genNote').textContent = `${fail} 格失败（点缩略图上的「重画」）`;
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: conc }, worker));
+  } finally {
+    const aborted = state.abort?.signal.aborted;
+    state.busy = false;
+    st.textContent = aborted ? '已停止' : (fail ? `完成，${fail} 格失败` : '全部完成');
+    if (!aborted) fill.style.width = '100%';
+    updateThumbs();
+    persistProject();
+    if (!fail && !aborted) toast(`画完了 ${done} 格`, 'ok');
+    if (fail && !aborted) {
+      const bad = p.panels.find(x => x.status === 'fail');
+      const msg = friendlyApiError(bad?.error || '');
+      $('#genNote').textContent = msg.split('\n')[0];
+      toast(msg, 'err');
+    }
+  }
+}
+
+function updateThumb(panel) {
+  const el = state.thumbs.get(panel.id);
+  if (!el) return;
+  el.className = 'thumb ' + panel.status;
+  el.innerHTML = `<span class="n">${panel.index}</span>` +
+    (panel.img ? `<img src="${panel.img}" alt="" /><button class="re" data-regen="${panel.id}">重画</button>` : '') +
+    (panel.status === 'fail' ? `<button class="re" data-regen="${panel.id}">重试</button>` : '');
+}
+
+function updateThumbs() {
+  const host = $('#thumbs');
+  const p = state.project;
+  if (!p) return;
+  state.thumbs.clear();
+  host.innerHTML = '';
+  p.panels.forEach(panel => {
+    const d = document.createElement('div');
+    d.className = 'thumb ' + (panel.status || 'idle');
+    host.appendChild(d);
+    state.thumbs.set(panel.id, d);
+    updateThumb(panel);
+  });
+}
+
+/* ---------------- 页编辑器 ---------------- */
+
+function renderPagesEditor() {
+  const host = $('#pagesEditor');
+  const p = state.project;
+  if (!p || !p.pages.length) {
+    host.innerHTML = '<p class="hint">还没有成页。先拆分镜。</p>';
+    return;
+  }
+  host.innerHTML = '';
+  p.pages.forEach((page, i) => {
+    const n = page.panelIds.length;
+    const cands = p.format === 'webtoon' ? [] : candidatesFor(n);
+    const row = document.createElement('div');
+    row.className = 'page-item';
+    row.innerHTML = `
+      <div class="pt">第 ${i + 1} 页 · ${n} 格<small>${page.name || ''}${i === state.activePage ? ' · 当前页' : ''}</small></div>
+      ${cands.length > 1
+        ? `<select data-page="${i}">${cands.map(t => `<option value="${t.id}"${t.id === page.id ? ' selected' : ''}>${t.name}</option>`).join('')}</select>`
+        : `<span class="tagchiplike">${page.name || ''}</span>`}`;
+    row.onclick = () => { state.activePage = i; renderPagesEditor(); scheduleRepaint(); };
+    host.appendChild(row);
+  });
+  host.onchange = (e) => {
+    const sel = e.target.closest('select[data-page]');
+    if (!sel) return;
+    const i = Number(sel.dataset.page);
+    const t = byId(sel.value);
+    if (!t) return;
+    p.pages[i] = { ...p.pages[i], id: t.id, name: t.name, cells: t.cells, ratio: t.ratio };
+    persistProject();
+    renderPagesEditor();
+    scheduleRepaint();
+  };
+}
+
+/* ---------------- 导出 ---------------- */
+
+async function renderForExport(pageIndex) {
+  const p = state.project;
+  const page = p.pages[pageIndex];
+  const map = new Map(p.panels.map(x => [x.id, x]));
+  const images = new Map();
+  p.panels.forEach(x => { const el = imageEl(x); if (el) images.set(x.id, el); });
+  const pagePanels = page.panelIds.map(id => map.get(id)).filter(Boolean);
+  return renderPage({
+    page, panels: pagePanels, images,
+    width: 1400,
+    bubbleFont: Number($('#rngBubble').value || 24) * 2.3,
+    inkWidth: Number($('#selInk').value || 3.6) * 2.2,
+    bw: styleOf(p.styleId).bw,
+    pageNo: pageIndex + 1,
+  });
+}
+
+async function exportCurrentPage() {
+  const p = state.project;
+  if (!p?.pages?.length) { toast('还没有可导出的页', 'err'); return; }
+  try {
+    const cv = await renderForExport(state.activePage);
+    const blob = await pageToBlob(cv);
+    download(blob, `${safeName(p.title)}_第${String(state.activePage + 1).padStart(2, '0')}页.png`);
+    toast('已导出当前页', 'ok');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function exportZip() {
+  const p = state.project;
+  if (!p?.pages?.length) { toast('还没有可导出的页', 'err'); return; }
+  const btn = $('#btnExportZip');
+  btn.disabled = true;
+  const old = btn.innerHTML;
+  btn.innerHTML = '<span class="spin"></span> 打包中…';
+  try {
+    const files = [];
+    for (let i = 0; i < p.pages.length; i++) {
+      btn.innerHTML = `<span class="spin"></span> 打包 ${i + 1}/${p.pages.length}`;
+      const cv = await renderForExport(i);
+      const blob = await pageToBlob(cv);
+      files.push({ name: `${safeName(p.title)}/第${String(i + 1).padStart(2, '0')}页.png`, data: await blobToU8(blob) });
+    }
+    const csv = new Blob([sheetToCSV(p)], { type: 'text/csv;charset=utf-8' });
+    files.push({ name: `${safeName(p.title)}/分镜表.csv`, data: await blobToU8(csv) });
+    const projBlob = new Blob([JSON.stringify({ ...p, panels: p.panels.map(x => ({ ...x, img: '' })) }, null, 1)], { type: 'application/json' });
+    files.push({ name: `${safeName(p.title)}/工程.json`, data: await blobToU8(projBlob) });
+
+    const zip = makeZip(files);
+    download(zip, `${safeName(p.title)}_画格工坊.zip`);
+    toast('整本打包完成', 'ok');
+  } catch (e) {
+    toast('打包失败：' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = old;
+  }
+}
+
+/* ---------------- 设置 ---------------- */
+
+function openSettings() {
+  const c = state.cfg;
+  $('#inpBase').value = c.base || '';
+  $('#inpKey').value = c.key || '';
+  $('#inpTextModel').value = c.textModel || '';
+  $('#inpImageModel').value = c.imageModel || '';
+  $('#selSizeMode').value = c.sizeMode || 'auto';
+  $('#selConcurrency').value = String(c.concurrency || 2);
+  $('#chkDemo').checked = !!c.demo;
+  $('#chkProxy').checked = !!c.proxy;
+  $$('.chip[data-preset]').forEach(x => x.classList.toggle('is-active', x.dataset.preset === (c.preset || 'bairimeng')));
+  $('#modalSettings').hidden = false;
+}
+
+function saveSettings() {
+  const c = state.cfg;
+  c.base = normalizeBase($('#inpBase').value);
+  c.key = $('#inpKey').value.trim();
+  c.textModel = $('#inpTextModel').value.trim();
+  c.imageModel = $('#inpImageModel').value.trim();
+  c.sizeMode = $('#selSizeMode').value;
+  c.concurrency = Number($('#selConcurrency').value);
+  c.demo = $('#chkDemo').checked;
+  c.proxy = $('#chkProxy').checked;
+  c.preset = $('.chip.is-active[data-preset]')?.dataset.preset || 'custom';
+  LS.set(STORAGE.cfg, c);
+  $('#inpBase').value = c.base;
+  $('#modalSettings').hidden = true;
+  toast('已保存到本机', 'ok');
+}
+
+async function testConn() {
+  const st = $('#connState');
+  st.className = 'conn-state';
+  st.textContent = '连接中…';
+  const cfg = {
+    base: normalizeBase($('#inpBase').value),
+    key: $('#inpKey').value.trim(),
+  };
+  try {
+    const models = await listModels(cfg);
+    st.className = 'conn-state ok';
+    st.textContent = `✓ 通了，共 ${models.length} 个模型`;
+    fillModels(models);
+  } catch (e) {
+    st.className = 'conn-state bad';
+    st.textContent = '✗ ' + e.message.slice(0, 90);
+  }
+}
+
+function fillModels(models) {
+  const dl = $('#modelList');
+  dl.innerHTML = models.map(m => `<option value="${m}"></option>`).join('');
+  const img = models.filter(m => IMAGE_MODEL_HINTS.test(m));
+  const txt = models.filter(m => TEXT_MODEL_HINTS.test(m) && !IMAGE_MODEL_HINTS.test(m));
+  if (!$('#inpImageModel').value && img.length) $('#inpImageModel').value = img[0];
+  if (!$('#inpTextModel').value && txt.length) $('#inpTextModel').value = txt[0];
+  $('#modelHint').innerHTML =
+    `识别到 <b>${txt.length}</b> 个文本模型、<b>${img.length}</b> 个图像模型。` +
+    (img.length ? `图像可选：${img.slice(0, 6).join(' / ')}` : '没识别到图像模型，可手动填写。');
+}
+
+/* ---------------- 工程存取 ---------------- */
+
+function saveProjectFile() {
+  const p = state.project;
+  if (!p) return;
+  const blob = new Blob([JSON.stringify({ ...p, panels: p.panels.map(x => ({ ...x, img: '' })), _v: 1 }, null, 1)], { type: 'application/json' });
+  download(blob, `${safeName(p.title)}_工程.json`);
+  toast('工程已保存（不含图片）');
+}
+
+function loadProjectFile(file) {
+  const fr = new FileReader();
+  fr.onload = () => {
+    try {
+      const j = JSON.parse(fr.result);
+      if (!j.panels || !Array.isArray(j.panels)) throw new Error('不是工程文件');
+      j.panels.forEach(x => { if (!x.img) x.img = ''; x.status = x.img ? 'done' : 'idle'; });
+      if (!j.pages || !j.pages.length) j.pages = autoLayout(j.panels, { format: j.format || 'page' });
+      state.project = j;
+      state.imgCache.clear();
+      $('#inpTitle').value = j.title || '';
+      $('#inpText').value = j.text || '';
+      $('#selDensity').value = j.density || 'normal';
+      $$('.seg-btn').forEach(b => b.classList.toggle('is-active', b.dataset.format === (j.format || 'page')));
+      renderStyleGrid();
+      updateTextMeta();
+      persistProject();
+      setStep(2);
+      toast('工程已载入', 'ok');
+    } catch (e) { toast('读取失败：' + e.message, 'err'); }
+  };
+  fr.readAsText(file);
+}
+
+/* ---------------- 阅读模式 ---------------- */
+
+async function openReader() {
+  const p = state.project;
+  if (!p?.pages?.length) { toast('还没有成页', 'err'); return; }
+  const body = $('#readerBody');
+  body.innerHTML = '<p style="color:#c9c0aa">渲染中…</p>';
+  $('#reader').hidden = false;
+  body.innerHTML = '';
+  for (let i = 0; i < p.pages.length; i++) {
+    const cv = await renderForExport(i);
+    const b = await pageToBlob(cv);
+    const img = document.createElement('img');
+    img.src = URL.createObjectURL(b);
+    img.alt = `第${i + 1}页`;
+    body.appendChild(img);
+  }
+}
+
+/* ---------------- 示例文本 ---------------- */
+
+const SAMPLE = `第一章 雪夜叩门
+
+长安城的雪下到第三日，朱雀大街上的车辙都被填平了。
+
+沈砚拢了拢被雪打湿的衣襟，抬手推开那扇朱漆剥落的门。门轴发出一声悠长的呻吟，像谁在黑暗里叹了口气。
+
+“你终于来了。”女子背对着他站在窗前，声音比屋外的雪还冷，“我等了你三年。”
+
+沈砚停在门槛外，没有进去。“你等的是另一个人。”他说，“他从三年前那一夜起，就再没出过宫门。”
+
+窗纸被风掀了一下，烛火猛地矮了半截。女子终于回过头来——她的右眼上覆着一层薄薄的银箔，在烛光里像一枚被冻住的月亮。
+
+“那你也该知道，”她慢慢走近，袖口滑落，露出一截缠着黑绳的手腕，“今晚过后，这长安城里，只能活一个姓沈的。”
+
+“砰——”
+
+门在她身后自己关上了。雪涌进来一线，很快又被暖气融化。`;
+
+/* ---------------- 结构操作 ---------------- */
+
+function relayoutAll() {
+  const p = state.project;
+  if (!p?.panels?.length) { toast('还没有分镜', 'err'); return; }
+  p.pages = autoLayout(p.panels, { format: p.format });
+  state.activePage = 0;
+  persistProject();
+  if (state.step === 4) renderPagesEditor();
+  renderPanels();
+  scheduleRepaint();
+  toast(`重新排成 ${p.pages.length} 页`);
+}
+
+function addBlankPanel() {
+  const p = ensureProject();
+  p.panels.push({
+    id: uid('pn'), index: p.panels.length + 1, shot: '中景',
+    scene: '', action: '', importance: 3, dialogue: [], img: '', status: 'idle', error: '',
+  });
+  p.pages = autoLayout(p.panels, { format: p.format });
+  renderPanels(); persistProject(); scheduleRepaint();
+}
+
+/* ---------------- 事件绑定 ---------------- */
+
+function bindEvents() {
+  const p = () => state.project;
+
+  $$('.step').forEach(b => b.onclick = () => {
+    const n = Number(b.dataset.step);
+    if (n >= 2 && !(p()?.panels?.length)) { toast('先在第 1 步拆分镜', 'err'); return; }
+    setStep(n);
+  });
+
+  $('#btnSettings').onclick = openSettings;
+  $$('#modalSettings [data-close]').forEach(el => el.onclick = () => { $('#modalSettings').hidden = true; });
+
+  $$('.chip[data-preset]').forEach(chip => chip.onclick = () => {
+    $$('.chip[data-preset]').forEach(x => x.classList.toggle('is-active', x === chip));
+    const v = PRESETS[chip.dataset.preset];
+    if (v) $('#inpBase').value = v;
+    if (chip.dataset.preset === 'custom') $('#inpBase').focus();
+  });
+
+  $('#btnTest').onclick = testConn;
+  $('#btnModels').onclick = testConn;
+  $('#btnSaveCfg').onclick = saveSettings;
+  $('#btnClearKey').onclick = () => {
+    $('#inpKey').value = '';
+    state.cfg.key = '';
+    LS.set(STORAGE.cfg, state.cfg);
+    toast('已清空密钥');
+  };
+
+  $('#btnSplit').onclick = () => doSplit(false);
+  $('#btnOneClick').onclick = () => doSplit(true);
+  $('#btnSample').onclick = () => {
+    $('#inpText').value = SAMPLE;
+    $('#inpTitle').value = $('#inpTitle').value || '雪夜叩门';
+    updateTextMeta();
+    toast('示例已填入，点「开始拆分镜」');
+  };
+  $('#fileTxt').onchange = (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const fr = new FileReader();
+    fr.onload = () => {
+      $('#inpText').value = String(fr.result);
+      if (!$('#inpTitle').value) $('#inpTitle').value = f.name.replace(/\.[^.]+$/, '');
+      updateTextMeta();
+      toast('已导入 ' + f.name);
+    };
+    fr.readAsText(f, 'utf-8');
+    e.target.value = '';
+  };
+  $('#inpText').addEventListener('input', () => {
+    updateTextMeta();
+    const pr = p(); if (pr) { pr.text = $('#inpText').value; persistProject(); }
+  });
+  $('#selDensity').onchange = updateTextMeta;
+
+  $$('#segFormat .seg-btn').forEach(b => b.onclick = () => {
+    $$('#segFormat .seg-btn').forEach(x => x.classList.toggle('is-active', x === b));
+    const pr = ensureProject();
+    pr.format = b.dataset.format;
+    if (pr.panels.length) { pr.pages = autoLayout(pr.panels, { format: pr.format }); renderPanels(); persistProject(); scheduleRepaint(); }
+  });
+
+  $('#btnLayoutAll').onclick = relayoutAll;
+  $('#btnAddPanel').onclick = addBlankPanel;
+  $('#btnExportSheet').onclick = () => {
+    if (!p()?.panels?.length) { toast('还没有分镜', 'err'); return; }
+    download(new Blob([sheetToCSV(p())], { type: 'text/csv;charset=utf-8' }), `${safeName(p().title)}_分镜表.csv`);
+    toast('分镜表已导出');
+  };
+
+  $('#btnGenAll').onclick = () => generateAll();
+  $('#btnGenFirst').onclick = () => {
+    const first = p()?.panels?.[0];
+    if (!first) { toast('还没有分镜', 'err'); return; }
+    generateAll([first.id]);
+  };
+  $('#btnGenStop').onclick = () => {
+    state.abort?.abort();
+    toast('已停止');
+  };
+  $('#thumbs').onclick = (e) => {
+    const b = e.target.closest('[data-regen]');
+    if (b) generateOne(b.dataset.regen, true);
+  };
+
+  $('#rngBubble').oninput = scheduleRepaint;
+  $('#selInk').onchange = scheduleRepaint;
+
+  $('#btnExportZip').onclick = exportZip;
+  $('#btnExportPng').onclick = exportCurrentPage;
+  $('#btnSaveProject').onclick = saveProjectFile;
+  $('#fileProject').onchange = (e) => {
+    const f = e.target.files?.[0];
+    if (f) loadProjectFile(f);
+    e.target.value = '';
+  };
+
+  $('#btnReader').onclick = openReader;
+  $('#btnReaderClose').onclick = () => { $('#reader').hidden = true; $('#readerBody').innerHTML = ''; };
+
+  $('#zoomIn').onclick = () => { state.zoom = clamp(state.zoom + 0.12, 0.5, 1.6); $('#zoomVal').textContent = Math.round(state.zoom * 100) + '%'; scheduleRepaint(); };
+  $('#zoomOut').onclick = () => { state.zoom = clamp(state.zoom - 0.12, 0.5, 1.6); $('#zoomVal').textContent = Math.round(state.zoom * 100) + '%'; scheduleRepaint(); };
+
+  $('#canvasScroll').addEventListener('click', (e) => {
+    const card = e.target.closest('.page-card');
+    if (!card) return;
+    state.activePage = Number(card.dataset.page);
+    $$('.page-card').forEach(c => c.style.outline = '');
+    card.style.outline = '3px solid rgba(209,80,60,.55)';
+    if (state.step === 4) renderPagesEditor();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); doSplit(false); }
+    if (e.key === 'Escape') {
+      $('#modalSettings').hidden = true;
+      if (!$('#reader').hidden) { $('#reader').hidden = true; $('#readerBody').innerHTML = ''; }
+    }
+  });
+
+  bindPanelEvents();
+  window.addEventListener('resize', () => scheduleRepaint());
+}
+
+/* ---------------- 初始化 ---------------- */
+
+function restore() {
+  const p = state.project;
+  if (p) {
+    $('#inpTitle').value = p.title || '';
+    $('#inpText').value = p.text || '';
+    $('#selDensity').value = p.density || 'normal';
+    $('#selLang').value = p.lang || 'zh';
+    $$('#segFormat .seg-btn').forEach(b => b.classList.toggle('is-active', b.dataset.format === (p.format || 'page')));
+    $('#inpBase').placeholder = state.cfg.base || '-';
+    if (p.panels?.length && !p.pages?.length) p.pages = autoLayout(p.panels, { format: p.format || 'page' });
+  }
+  updateTextMeta();
+  renderStyleGrid();
+  if (p?.panels?.length) { renderChars(); renderPanels(); }
+  scheduleRepaint();
+}
+
+function init() {
+  bindEvents();
+  restore();
+  if (!state.cfg.key && !state.cfg.demo) {
+    setTimeout(() => toast('先在「⚙ 接口」里填密钥；现在也可以直接用演示模式跑通流程'), 700);
+  }
+}
+
+init();
+

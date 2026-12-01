@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>画格工坊 MANGA FORGE · 小说一键转漫画</title>
+<meta name="description" content="粘贴小说或剧本，AI 自动拆分镜、定宫格、出画，一键生成漫画页。支持任意 OpenAI 兼容接口与自定义模型密钥。" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23f6f0e2'/%3E%3Cpath d='M12 14h18v36H12zM34 14h18v16H34zM34 34h18v16H34z' fill='none' stroke='%23241f1a' stroke-width='3.4'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body>
+
+<!-- 手绘线条滤镜 -->
+<svg class="svg-defs" aria-hidden="true">
+  <defs>
+    <filter id="rough" x="-6%" y="-6%" width="112%" height="112%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.022" numOctaves="3" seed="7" result="n" />
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="2.6" xChannelSelector="R" yChannelSelector="G" />
+    </filter>
+    <filter id="rough-strong" x="-8%" y="-8%" width="116%" height="116%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="2" seed="3" result="n" />
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="4.2" xChannelSelector="R" yChannelSelector="G" />
+    </filter>
+  </defs>
+</svg>
+
+<div class="grain" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 64 64" class="brand-mark" aria-hidden="true">
+      <rect x="3" y="3" width="58" height="58" rx="12" fill="none" stroke="currentColor" stroke-width="2.4" />
+      <path d="M12 13h17v38H12zM33 13h19v17H33zM33 34h19v17H33z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" />
+      <path d="M16 45l9-9M17 24l8 8" stroke="currentColor" stroke-width="1.6" opacity=".6" />
+    </svg>
+    <div class="brand-txt">
+      <h1>画格工坊<em>MANGA FORGE</em></h1>
+      <p>小说 / 剧本 → 分镜 → 宫格 → 成页</p>
+    </div>
+  </div>
+
+  <nav class="steps" id="steps">
+    <button class="step is-active" data-step="1"><i>1</i><span>导入文稿</span></button>
+    <button class="step" data-step="2"><i>2</i><span>拆解分镜</span></button>
+    <button class="step" data-step="3"><i>3</i><span>逐格出画</span></button>
+    <button class="step" data-step="4"><i>4</i><span>排版成页</span></button>
+  </nav>
+
+  <div class="top-actions">
+    <button class="btn btn-ghost" id="btnReader" title="阅读模式">▤ 阅读</button>
+    <button class="btn btn-ghost" id="btnSettings" title="接口与密钥设置">⚙ 接口</button>
+  </div>
+</header>
+
+<main class="stage">
+
+  <!-- ================= 左：工作区 ================= -->
+  <section class="work">
+    <div class="work-inner">
+
+      <!-- STEP 1 -->
+      <div class="view is-active" data-view="1">
+        <div class="card card-sheet">
+          <span class="tape tape-tl"></span>
+          <h2>① 把故事丢进来</h2>
+          <p class="hint">粘贴小说、剧本、同人稿都行。建议 800~6000 字一段，一次做一章更稳。</p>
+
+          <div class="title-row">
+            <label class="field grow">
+              <span>作品名</span>
+              <input id="inpTitle" type="text" placeholder="例如：雪落长安 · 第一章" />
+            </label>
+            <label class="field">
+              <span>文稿类型</span>
+              <select id="selSourceType">
+                <option value="novel">小说</option>
+                <option value="script">剧本</option>
+                <option value="outline">大纲</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="textarea-wrap">
+            <textarea id="inpText" spellcheck="false" placeholder="第一章  雪夜
+
+长安城的雪下到第三日，沈砚终于推开了那扇朱漆剥落的门。
+“你终于来了。”女子背对着他，声音比雪还冷……"></textarea>
+            <div class="text-meta">
+              <span id="textCount">0 字</span>
+              <span class="dot">·</span>
+              <span id="panelEstimate">预计 0 格</span>
+              <button class="link-doodle" id="btnSample">填入示例</button>
+              <label class="link-doodle">导入 txt<input type="file" id="fileTxt" accept=".txt,.md,.json,text/plain" hidden /></label>
+            </div>
+          </div>
+
+          <h3 class="sec-title">画面风格</h3>
+          <div class="style-grid" id="styleGrid"></div>
+
+          <h3 class="sec-title">成页形态</h3>
+          <div class="seg" id="segFormat">
+            <button class="seg-btn is-active" data-format="page">页漫 2:3</button>
+            <button class="seg-btn" data-format="webtoon">条漫 竖屏</button>
+          </div>
+
+          <div class="cta-row">
+            <label class="field">
+              <span>拆分镜颗粒度</span>
+              <select id="selDensity">
+                <option value="lite">精简（6~8 格/千字）</option>
+                <option value="normal" selected>标准（9~12 格/千字）</option>
+                <option value="dense">密集（13~18 格/千字）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>气泡语言</span>
+              <select id="selLang">
+                <option value="zh" selected>中文</option>
+                <option value="en">英文（保留中文名）</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="cta-row" style="margin-top:18px;">
+            <button class="btn btn-primary btn-big" id="btnSplit" style="margin-top:0;flex:1;">✎ 开始拆分镜</button>
+            <button class="btn btn-big" id="btnOneClick" style="margin-top:0;flex:0 0 auto;" title="拆镜 → 出画 → 排版，一气跑完">⚡ 一键直出</button>
+          </div>
+          <p class="hint tiny">调用你在「接口」里配置的文本模型；没配也能先用演示模式跑通全流程。</p>
+        </div>
+      </div>
+
+      <!-- STEP 2 -->
+      <div class="view" data-view="2">
+        <div class="card">
+          <span class="tape tape-tr"></span>
+          <h2>② 分镜表 &amp; 角色卡</h2>
+          <p class="hint">角色卡会影响每一格的画面，改动后点「按新设定出画」即可重跑。</p>
+
+          <div class="chars" id="chars"></div>
+
+          <div class="panel-tools">
+            <span id="panelCount" class="pill">0 格</span>
+            <button class="btn btn-small" id="btnLayoutAll">⇄ 重新匹配宫格</button>
+            <button class="btn btn-small" id="btnAddPanel">＋ 加一格</button>
+            <button class="btn btn-small" id="btnExportSheet">⬇ 导出分镜表</button>
+          </div>
+
+          <div class="panels" id="panels"></div>
+        </div>
+      </div>
+
+      <!-- STEP 3 -->
+      <div class="view" data-view="3">
+        <div class="card">
+          <span class="tape tape-tl"></span>
+          <h2>③ 逐格出画</h2>
+          <p class="hint">先跑一格看风格对不对，再整本跑。失败会自动重试，单格可重绘。</p>
+
+          <div class="gen-bar">
+            <div class="progress"><div class="progress-fill" id="genFill"></div></div>
+            <div class="gen-meta"><span id="genStatus">待开始</span><span id="genCount">0 / 0</span></div>
+          </div>
+
+          <div class="cta-row">
+            <button class="btn btn-primary" id="btnGenAll">▶ 全部出画</button>
+            <button class="btn" id="btnGenFirst">试画第一格</button>
+            <button class="btn btn-danger" id="btnGenStop">■ 停止</button>
+          </div>
+
+          <div class="gen-note" id="genNote"></div>
+          <div class="thumbs" id="thumbs"></div>
+        </div>
+      </div>
+
+      <!-- STEP 4 -->
+      <div class="view" data-view="4">
+        <div class="card">
+          <span class="tape tape-tr"></span>
+          <h2>④ 排版成页</h2>
+          <p class="hint">宫格、气泡、旁白框全自动排版。可逐页换版式，满意后导出。</p>
+
+          <div class="cta-row">
+            <label class="field grow">
+              <span>气泡字号</span>
+              <input id="rngBubble" type="range" min="16" max="34" value="24" />
+            </label>
+            <label class="field">
+              <span>描边粗细</span>
+              <select id="selInk">
+                <option value="2.6">正常</option>
+                <option value="3.6" selected>浓墨</option>
+                <option value="5">粗犷</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="cta-row">
+            <button class="btn btn-primary" id="btnExportZip">⬇ 打包下载整本</button>
+            <button class="btn" id="btnExportPng">⬇ 下载当前页</button>
+            <button class="btn" id="btnSaveProject">💾 存工程 JSON</button>
+            <label class="btn">📂 读工程<input type="file" id="fileProject" accept=".json" hidden /></label>
+          </div>
+
+          <div class="pages-editor" id="pagesEditor"></div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ================= 右：舞台 ================= -->
+  <aside class="canvas-panel">
+    <div class="canvas-head">
+      <span class="cb-label" id="canvasLabel">页面预览</span>
+      <div class="canvas-zoom">
+        <button class="mini" id="zoomOut">−</button>
+        <span id="zoomVal">100%</span>
+        <button class="mini" id="zoomIn">＋</button>
+      </div>
+    </div>
+    <div class="canvas-scroll" id="canvasScroll">
+      <div class="paper-empty" id="emptyPaper">
+        <svg viewBox="0 0 220 160" class="doodle">
+          <path d="M18 128c22-38 46-52 66-44 22 9 8 42 30 44 22 2 26-34 52-46" fill="none" stroke="#241f1a" stroke-width="2.4" stroke-linecap="round" />
+          <path d="M160 60l14-6-4 14" fill="none" stroke="#241f1a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          <rect x="30" y="18" width="46" height="34" rx="3" fill="none" stroke="#241f1a" stroke-width="2" opacity=".45" />
+          <rect x="84" y="18" width="46" height="34" rx="3" fill="none" stroke="#241f1a" stroke-width="2" opacity=".45" />
+          <rect x="138" y="18" width="46" height="34" rx="3" fill="none" stroke="#241f1a" stroke-width="2" opacity=".45" />
+        </svg>
+        <p>左边把故事丢进来，<br />这里就会长出分镜和成页。</p>
+      </div>
+      <div class="pages" id="pagesHost"></div>
+    </div>
+  </aside>
+</main>
+
+<!-- ================= 设置弹窗 ================= -->
+<div class="modal" id="modalSettings" hidden>
+  <div class="modal-mask" data-close></div>
+  <div class="modal-box card">
+    <span class="tape tape-tl"></span>
+    <button class="modal-x" data-close aria-label="关闭">✕</button>
+    <h2>接口 / 模型 / 密钥</h2>
+    <p class="hint">浏览器直连 OpenAI 兼容接口，密钥只存在你本机 localStorage，不会经过任何服务器。</p>
+
+    <div class="preset-row">
+      <button class="chip is-active" data-preset="bairimeng">Bairimeng 中转（默认）</button>
+      <button class="chip" data-preset="openai">OpenAI 官方</button>
+      <button class="chip" data-preset="custom">自定义</button>
+    </div>
+
+    <label class="field">
+      <span>接口地址 Base URL</span>
+      <input id="inpBase" type="text" spellcheck="false" placeholder="https://mx.fakashop.ccwu.cc/v1" />
+      <small>只填到 /v1 为止；不带 /v1 会自动补上。</small>
+    </label>
+
+    <label class="field">
+      <span>API Key</span>
+      <input id="inpKey" type="password" spellcheck="false" placeholder="sk-..." />
+      <small>在商城购买后拿到的 key，只保存在本地。</small>
+    </label>
+
+    <div class="cta-row">
+      <button class="btn btn-small" id="btnTest">⚡ 测试连接</button>
+      <button class="btn btn-small" id="btnModels">↻ 拉取模型列表</button>
+      <span class="conn-state" id="connState"></span>
+    </div>
+
+    <label class="field">
+      <span>文本模型（拆分镜 / 改稿）</span>
+      <input id="inpTextModel" type="text" spellcheck="false" list="modelList" placeholder="deepseek/deepseek-v4-flash / gpt-4o-mini / claude-sonnet-4" />
+    </label>
+
+    <label class="field">
+      <span>图像模型（出画）</span>
+      <input id="inpImageModel" type="text" spellcheck="false" list="modelList" placeholder="dola-seedream-5.0-flash-t2i / flux / qwen-image / nano-banana" />
+    </label>
+    <datalist id="modelList"></datalist>
+    <div class="model-hint" id="modelHint">Bairimeng 用 OpenAI 风格协议：出画走 <b>/v1/images/generations</b>，拆镜走 <b>/v1/chat/completions</b>。模型名以你账号「拉取模型列表」里的为准。</div>
+
+    <div class="cta-row">
+      <label class="field">
+        <span>出图尺寸策略</span>
+        <select id="selSizeMode">
+          <option value="auto" selected>自动跟随宫格比例</option>
+          <option value="square">统一 1:1</option>
+          <option value="portrait">统一 3:4</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>并发出图数</span>
+        <select id="selConcurrency">
+          <option value="1">1（最稳）</option>
+          <option value="2" selected>2</option>
+          <option value="3">3</option>
+          <option value="4">4（最快）</option>
+        </select>
+      </label>
+    </div>
+
+    <label class="check-row">
+      <input type="checkbox" id="chkDemo" />
+      <span>演示模式：不调用接口，用本地占位线稿跑通流程（省额度，先看效果）</span>
+    </label>
+    <label class="check-row">
+      <input type="checkbox" id="chkProxy" />
+      <span>图片代理：出图链接跨域存不了时，经 images.weserv.nl 中转（保证能导出）</span>
+    </label>
+
+    <div class="cta-row end">
+      <button class="btn btn-ghost" id="btnClearKey">清空密钥</button>
+      <button class="btn btn-primary" id="btnSaveCfg">保存并关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 阅读模式 ================= -->
+<div class="reader" id="reader" hidden>
+  <div class="reader-bar">
+    <span>阅读模式</span>
+    <button class="btn btn-small" id="btnReaderClose">✕ 关闭</button>
+  </div>
+  <div class="reader-body" id="readerBody"></div>
+</div>
+
+<div class="toasts" id="toasts"></div>
+
+<script type="module" src="assets/js/app.js"></script>
+</body>
+</html>

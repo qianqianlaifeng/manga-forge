@@ -1,0 +1,203 @@
+/* ============================================================
+   layout.js —— 宫格版式库 + 自动构图匹配（DP）
+   ============================================================ */
+
+/** 归一化坐标：x/y/w/h 均为 0~1，顺序即阅读顺序 */
+const T = (id, name, cells, opt = {}) => ({
+  id, name,
+  cells: cells.map(([x, y, w, h]) => ({ x, y, w, h })),
+  ratio: opt.ratio || 1.5,          // 高 / 宽
+  tags: opt.tags || [],
+});
+
+export const TEMPLATES = [
+  T('s1', '整页大格', [[0, 0, 1, 1]], { tags: ['高潮', '跨页'] }),
+  T('s2h', '上下二分', [[0, 0, 1, .5], [0, .5, 1, .5]], { tags: ['对白'] }),
+  T('s2v', '左右二分', [[0, 0, .5, 1], [.5, 0, .5, 1]], { tags: ['对峙'] }),
+  T('s3b', '三条横割', [[0, 0, 1, .34], [0, .34, 1, .33], [0, .67, 1, .33]], { tags: ['对白'] }),
+  T('s3t', '上大下双', [[0, 0, 1, .62], [0, .62, .5, .38], [.5, .62, .5, .38]], { tags: ['主视觉'] }),
+  T('s3u', '上双下大', [[0, 0, .5, .38], [.5, 0, .5, .38], [0, .38, 1, .62]], { tags: ['主视觉'] }),
+  T('s3l', '左大右双', [[0, 0, .62, 1], [.62, 0, .38, .5], [.62, .5, .38, .5]], { tags: ['竖构图'] }),
+  T('s4g', '四宫格', [[0, 0, .5, .5], [.5, 0, .5, .5], [0, .5, .5, .5], [.5, .5, .5, .5]], { tags: ['均匀'] }),
+  T('s4b', '四条横割', [[0, 0, 1, .25], [0, .25, 1, .25], [0, .5, 1, .25], [0, .75, 1, .25]], { tags: ['对话密集'] }),
+  T('s4m', '一大两中一小', [[0, 0, 1, .42], [0, .42, .5, .3], [.5, .42, .5, .3], [0, .72, 1, .28]], { tags: ['节奏'] }),
+  T('s5a', '一横四格', [[0, 0, 1, .34], [0, .34, .5, .28], [.5, .34, .5, .28], [0, .62, .5, .38], [.5, .62, .5, .38]], { tags: ['推进'] }),
+  T('s5b', '双人开场压底', [[0, 0, .5, .26], [.5, 0, .5, .26], [0, .26, .5, .34], [.5, .26, .5, .34], [0, .6, 1, .4]], { tags: ['收尾'] }),
+  T('s6g', '三行两列', [[0, 0, .5, .334], [.5, 0, .5, .334], [0, .334, .5, .333], [.5, .334, .5, .333], [0, .667, .5, .333], [.5, .667, .5, .333]], { tags: ['对话密集', '均匀'] }),
+  T('s6m', '六格交叠', [[0, 0, 1, .36], [0, .36, .5, .22], [.5, .36, .5, .22], [0, .58, .5, .22], [.5, .58, .5, .22], [0, .8, 1, .2]], { tags: ['叙事'] }),
+  T('s7m', '七格细切', [[0, 0, 1, .2], [0, .2, .5, .2], [.5, .2, .5, .2], [0, .4, .5, .2], [.5, .4, .5, .2], [0, .6, .5, .2], [.5, .6, .5, .2], [0, .8, 1, .2]] , { tags: ['超密'] }),
+  T('s8g', '四行两列', [[0, 0, .5, .25], [.5, 0, .5, .25], [0, .25, .5, .25], [.5, .25, .5, .25], [0, .5, .5, .25], [.5, .5, .5, .25], [0, .75, .5, .25], [.5, .75, .5, .25]], { tags: ['超密'] }),
+];
+
+/* 修正 s7m 格数（上面写了 8 个，改为真·七格） */
+TEMPLATES.find(t => t.id === 's7m').cells = [
+  { x: 0, y: 0, w: 1, h: .22 },
+  { x: 0, y: .22, w: .5, h: .22 }, { x: .5, y: .22, w: .5, h: .22 },
+  { x: 0, y: .44, w: .5, h: .22 }, { x: .5, y: .44, w: .5, h: .22 },
+  { x: 0, y: .66, w: .5, h: .17 }, { x: .5, y: .66, w: .5, h: .17 },
+  { x: 0, y: .83, w: 1, h: .17 },
+];
+TEMPLATES.find(t => t.id === 's7m').name = '七格细切';
+
+export const byId = (id) => TEMPLATES.find(t => t.id === id);
+
+export function templatesFor(n, format = 'page') {
+  if (format === 'webtoon') return [{ id: 'w-auto', name: '条漫自动', dynamic: true, cells: [], ratio: 1 }];
+  return TEMPLATES.filter(t => t.cells.length === n);
+}
+
+/* ---------------- 权重 ---------------- */
+
+export function panelWeight(p) {
+  const dlgChars = (p.dialogue || []).reduce((s, d) => s + (d.text || '').length, 0);
+  const imp = Number(p.importance) || 3;
+  const shotBoost = /大远景|特写|大特写/.test(p.shot || '') ? 0.5 : 0;
+  return imp * 2.2 + Math.min(dlgChars / 16, 3.4) + shotBoost;
+}
+
+/* ---------------- 条漫动态版式 ---------------- */
+
+function webtoonLayout(panels) {
+  const raw = panels.map(p => {
+    const imp = Number(p.importance) || 3;
+    const dlg = (p.dialogue || []).reduce((s, d) => s + (d.text || '').length, 0);
+    return 0.78 + imp * 0.17 + Math.min(dlg / 26, 0.55);
+  });
+  const sum = raw.reduce((a, b) => a + b, 0);
+  let y = 0;
+  const cells = raw.map(h => {
+    const cell = { x: 0, y: y / sum, w: 1, h: h / sum };
+    y += h;
+    return cell;
+  });
+  // 条漫：宽度为 1，总高 = sum 个"宽"单位
+  return { id: 'w-auto', name: '条漫自动', cells, ratio: sum, dynamic: true };
+}
+
+/* ---------------- 自动匹配 ---------------- */
+
+/**
+ * 把分镜序列切成页，并为每页挑选最合适的宫格。
+ * 用 DP 在「格数 / 面积分配 / 场景切分」之间取最优。
+ */
+export function autoLayout(panels, { format = 'page', densityBias = 3 } = {}) {
+  if (!panels.length) return [];
+  const n = panels.length;
+  const w = panels.map(panelWeight);
+  const totalW = w.reduce((a, b) => a + b, 0);
+
+  if (format === 'webtoon') {
+    const perPage = densityBias >= 6 ? 4 : 4;
+    const pages = [];
+    for (let i = 0; i < n; i += perPage) {
+      const group = panels.slice(i, i + perPage);
+      const lay = webtoonLayout(group);
+      pages.push({ ...lay, panelIds: group.map(p => p.id) });
+    }
+    return pages;
+  }
+
+  const INF = Infinity;
+  const dp = new Array(n + 1).fill(INF);
+  const from = new Array(n + 1).fill(-1);
+  const pick = new Array(n + 1).fill(null);
+  dp[0] = 0;
+
+  for (let i = 1; i <= n; i++) {
+    for (let k = 1; k <= 8; k++) {
+      const j = i - k;
+      if (j < 0) continue;
+      if (dp[j] === INF) continue;
+      const group = panels.slice(j, i);
+      const cands = templatesFor(k, 'page');
+      if (!cands.length) continue;
+      const gw = w.slice(j, i);
+      const sum = gw.reduce((a, b) => a + b, 0);
+      const desired = gw.map(x => x / sum).sort((a, b) => b - a);
+      const impMax = Math.max(...group.map(g => Number(g.importance) || 3));
+
+      let best = INF, bestT = null;
+      for (const t of cands) {
+        const areas = t.cells.map(c => c.w * c.h).sort((a, b) => b - a);
+        let fit = 0;
+        for (let x = 0; x < k; x++) fit += Math.abs((areas[x] || 0) - (desired[x] || 0));
+
+        // 页面基础开销 + 面积分配误差
+        let cost = 10 + fit * 100;
+
+        // 大格留给高潮；别把普通推进做成整页
+        if (k === 1) {
+          if (impMax >= 5) cost -= 24;
+          else if (impMax === 4) cost += 8;
+          else cost += 28;
+        }
+        if (k >= 6) cost += 6;
+
+        if (cost < best) { best = cost; bestT = t; }
+      }
+      if (!bestT) continue;
+
+      // 场景切换处切页更自然
+      let penalty = 0;
+      if (j > 0) {
+        const prev = panels[j - 1], cur = panels[j];
+        penalty += (prev.scene && cur.scene && prev.scene !== cur.scene) ? -3.5 : 2.5;
+      }
+      const cost = dp[j] + best + penalty;
+      if (cost < dp[i]) { dp[i] = cost; from[i] = j; pick[i] = bestT; }
+    }
+  }
+
+  const pages = [];
+  let cur = n;
+  while (cur > 0) {
+    const j = from[cur];
+    if (j < 0) break;
+    const t = pick[cur];
+    pages.unshift({
+      ...t,
+      panelIds: panels.slice(j, cur).map(p => p.id),
+    });
+    cur = j;
+  }
+  return rebalance(pages, panels);
+}
+
+/** 连续两页都是整页大格时合并成一页双格，避免整本都是单格页 */
+function rebalance(pages, panels) {
+  const map = new Map(panels.map(p => [p.id, p]));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < pages.length - 1; i++) {
+      const a = pages[i], b = pages[i + 1];
+      if (a.panelIds.length === 1 && b.panelIds.length === 1) {
+        const ids = [...a.panelIds, ...b.panelIds];
+        const t = TEMPLATES.find(x => x.id === 's2h');
+        pages.splice(i, 2, { ...t, panelIds: ids });
+        changed = true;
+        break;
+      }
+    }
+  }
+  return pages;
+}
+
+/** 某一页换版式（保持格数不变） */
+export function relayoutPage(page, panelsById, templateId) {
+  const t = byId(templateId);
+  if (!t) return page;
+  return { ...page, id: t.id, name: t.name, cells: t.cells, ratio: t.ratio };
+}
+
+/** 格子宽高比（用于选图尺寸） */
+export function cellAspect(cell, pageRatio = 1.5) {
+  const w = cell.w;
+  const h = cell.h * pageRatio;
+  return w / h;
+}
+
+/** 给某格挑一个可用的版式候选列表（同格数） */
+export function candidatesFor(n) {
+  return TEMPLATES.filter(t => t.cells.length === n);
+}
