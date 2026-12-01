@@ -530,13 +530,19 @@ export function renderPage({
     // 气泡：先画对白，最后画旁白（保证旁白可读）
     // 台词挂上说话人真实的头部坐标（看图定位得到），气泡与尾巴都按这个点走
     const faces = panel.faces || {};
+    const stage = panel.stage || [];
     const entries = (panel.dialogue || []).filter(d => d.text).map((d) => {
       const f = faces[d.speaker];
       if (!f) return d;
+      // 站位是剧本定的，优先信它；定位只用来微调高度和横向细节，防止模型认错人
+      const st = stage.find(x => x.name === d.speaker);
+      const sideX = st?.side === 'L' ? 0.27 : st?.side === 'R' ? 0.73 : null;
+      const x = sideX === null ? f.x : (Math.abs(f.x - sideX) <= 0.22 ? f.x : sideX);
+      const y = Math.min(0.46, Math.max(0.12, f.y));
       return {
         ...d,
-        side: f.x < 0.5 ? 'L' : 'R',
-        anchor: { x: rect.x + f.x * rect.w, y: rect.y + f.y * rect.h },
+        side: x < 0.5 ? 'L' : 'R',
+        anchor: { x: rect.x + x * rect.w, y: rect.y + y * rect.h },
       };
     });
     if (entries.length) {
