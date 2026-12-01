@@ -17,13 +17,14 @@ export function buildSystemPrompt(style, density = 'normal') {
 【输出格式】只输出一个 JSON 对象，禁止 markdown 代码块，禁止任何解释文字：
 {
   "characters": [{"name":"","identity":"","appearance":""}],
-  "panels": [{"shot":"","scene":"","action":"","importance":3,"dialogue":[{"type":"speech","speaker":"","text":""}]}]
+  "panels": [{"shot":"","scene":"","action":"","beat":"dialogue","importance":3,"dialogue":[{"type":"speech","speaker":"","text":""}]}]
 }
 
 【字段规则】
 - shot：只能从 大远景 / 远景 / 全景 / 中景 / 中近景 / 近景 / 特写 / 大特写 里选一个。
 - scene：地点·时间·氛围，≤20 字，例："长安城 雪夜 街口 冷蓝月光"。
 - action：画面描述 40~80 字。必须写清：主体人物在画面中的位置与朝向、正在做的动作、表情、关键道具、背景环境、光线方向。不要写台词，不要写心理活动，不要出现"镜头/分镜/画面"这类元词，只写画得出来的东西。
+- beat：这一格的情节功能，只能选 dialogue(对话/交锋) / action(动作/追逐/打斗) / scene(环境空镜/交代) / emotion(情绪/特写/静止) / turn(反转/揭示/高潮)。它决定排版时自动匹配哪种宫格。
 - importance：1~5。5=整页大格（情绪爆发/动作高潮/关键反转）；4=半页大格（重要场面）；3=常规推进；1~2=小格过渡或细节特写。
 - dialogue：0~2 条。type 取 speech(对话) / thought(心声) / shout(喊叫) / narration(旁白) / sfx(拟声，如"砰——""哗啦")。speaker 用角色名，旁白填"旁白"。单条 ≤30 字，口语化，可精简但不得改意。
 - characters：本段出现的角色。appearance 必须是可画的固定特征（年龄、发型发色、瞳色、体型、服装、标志物/伤疤），一次写死，后续绘制要靠它保持一致性；identity 写身份。
@@ -82,11 +83,22 @@ function normalizePanel(raw, index) {
     scene: String(raw?.scene || raw?.location || '').trim().slice(0, 40),
     action: String(raw?.action || raw?.desc || raw?.description || '').trim(),
     importance: imp,
+    beat: ['dialogue', 'action', 'scene', 'emotion', 'turn'].includes(raw?.beat) ? raw.beat : guessBeat(raw, imp),
     dialogue,
     img: '',
     status: 'idle',
     error: '',
   };
+}
+
+/** 模型没给 beat 时按字面猜一个，保证宫格匹配不落空 */
+function guessBeat(raw, imp) {
+  const t = `${raw?.action || ''} ${raw?.scene || ''}`;
+  if (imp >= 5 || /转身|回头|原来|竟是|突然|猛地|竟然|破门|揭开/.test(t)) return 'turn';
+  if (/跑|冲|打|斩|劈|踹|挥|扑|撞|踢|抓|撕|爆炸/.test(t)) return 'action';
+  if ((raw?.dialogue || []).length) return 'dialogue';
+  if (/没有|空无|只有|寂静|雪落|远处|街|房间|厅|窗/.test(t) && t.length < 46) return 'scene';
+  return 'emotion';
 }
 
 function mergeCharacters(list, incoming) {

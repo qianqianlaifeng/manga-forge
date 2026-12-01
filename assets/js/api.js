@@ -205,27 +205,42 @@ function digImage(j) {
   return out;
 }
 
-export async function genImage(cfg, { prompt, negative, size = '1024x1024', signal, n = 1 }) {
+export async function genImage(cfg, { prompt, negative, size = '1024x1024', signal, n = 1, image = '' }) {
   const body = {
     model: cfg.imageModel,
     prompt: negative ? `${prompt}\n\n【避免出现】${negative}` : prompt,
     n,
     size,
-    response_format: 'url',
+    // 优先要 base64：跨站图床多半没开 CORS，拿不到二进制就没法导出
+    response_format: 'b64_json',
   };
+  // 参考图（图生图）：多数中转沿用 OpenAI 的 image 字段，个别用 image_url
+  if (image) body.image = image;
   let j;
   try {
     j = await post(cfg, '/images/generations', body, { timeout: 240000, signal });
   } catch (e) {
     if (e.name === 'AbortError') throw e;
-    // 尺寸/参数不被接受时，退一步用最保守参数
+    // 尺寸/参考图参数不被接受时，退一步用最保守参数（保留提示词，放弃参考图）
     const fallback = { model: cfg.imageModel, prompt: body.prompt, n: 1 };
-    j = await post(cfg, '/images/generations', fallback, { timeout: 240000, signal });
+    try {
+      j = await post(cfg, '/images/generations', fallback, { timeout: 240000, signal });
+    } catch (e2) {
+      // 再退一步：只发尺寸
+      j = await post(cfg, '/images/generations', { model: cfg.imageModel, prompt: body.prompt, n: 1, size }, { timeout: 240000, signal });
+    }
   }
-  const found = digImage(j);
+  let found = digImage(j);
+  if (!found.url && !found.b64) {
+    // 有些中转只认 response_format:url，再试一次
+    try {
+      j = await post(cfg, '/images/generations', { ...body, response_format: 'url' }, { timeout: 240000, signal });
+      found = digImage(j);
+    } catch {}
+  }
   if (!found.url && !found.b64) {
     const s = JSON.stringify(j).slice(0, 300);
-    throw new Error('接口没有返回图片地址：' + s);
+    throw new Error('接口没有返回图片内容：' + s);
   }
   return found;
 }

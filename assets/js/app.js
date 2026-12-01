@@ -3,7 +3,7 @@
    ============================================================ */
 
 import {
-  STYLES, DEFAULT_CFG, PRESETS, STORAGE, LS, uid, clamp, sleep,
+  STYLES, BEATS, DEFAULT_CFG, PRESETS, STORAGE, LS, uid, clamp, sleep,
   TEXT_MODEL_HINTS, IMAGE_MODEL_HINTS,
 } from './config.js';
 import { normalizeBase, listModels, genImage, imageToDataURL, pickSize } from './api.js';
@@ -12,6 +12,8 @@ import { renderPage, pageToBlob } from './render.js';
 import { splitStoryboard, demoStoryboard, sheetToCSV, chunkText } from './storyboard.js';
 import { makeZip, blobToU8 } from './zip.js';
 import { makeDemoImage } from './demo.js';
+import { putImage, getImage, delImage } from './store.js';
+import { initFx, moveStepInk, setMotion } from './fx.js';
 
 /* ---------------- 状态 ---------------- */
 
@@ -26,6 +28,8 @@ const state = {
   busy: false,
   abort: null,
   lastError: '',
+  libFilter: 'all',
+  libItem: null,
 };
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -58,6 +62,24 @@ function download(blob, filename) {
 
 const safeName = (s) => (s || '未命名').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
 
+/** 大图压到 1400px JPEG，省内存也省 IndexedDB 体积 */
+function shrinkDataURL(dataUrl, max = 1400, quality = 0.9) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, max / Math.max(img.width, img.height));
+      if (scale >= 1 && dataUrl.length < 900000) return resolve(dataUrl);
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * scale);
+      c.height = Math.round(img.height * scale);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      try { resolve(c.toDataURL('image/jpeg', quality)); } catch { resolve(dataUrl); }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 function styleOf(id) {
   return STYLES.find(s => s.id === id) || STYLES[0];
 }
@@ -83,7 +105,7 @@ function persistProject() {
       LS.set(STORAGE.project, { ...p, updatedAt: Date.now() });
     } catch {
       // 图片太多超出配额：去掉图像再存
-      const slim = { ...p, panels: p.panels.map(x => ({ ...x, img: '' })) };
+      const slim = { ...p, panels: p.panels.map(x => ({ ...x, img: '', hasImg: !!x.hasImg })) };
       try { LS.set(STORAGE.project, { ...slim, updatedAt: Date.now() }); } catch {}
     }
   }, 700);
@@ -163,6 +185,7 @@ function repaint() {
 function setStep(n) {
   state.step = n;
   $$('.step').forEach(b => b.classList.toggle('is-active', Number(b.dataset.step) === n));
+  moveStepInk($('#steps'), n - 1);
   $$('.view').forEach(v => v.classList.toggle('is-active', Number(v.dataset.view) === n));
   if (n === 2) { renderChars(); renderPanels(); }
   if (n === 3) updateThumbs();
@@ -183,17 +206,23 @@ function renderStyleGrid() {
   const host = $('#styleGrid');
   const cur = state.project?.styleId || 'manga_bw';
   host.innerHTML = '';
-  STYLES.forEach(s => {
+  STYLES.forEach((s, i) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'style-card' + (s.id === cur ? ' is-active' : '');
     b.dataset.style = s.id;
-    b.innerHTML = `<div class="swatch" style="background:${s.swatch};"></div><b>${s.name}</b><small>${s.note}</small>`;
+    b.style.animationDelay = (i * 55) + 'ms';
+    b.title = `${s.name} · ${s.note}`;
+    b.innerHTML = `
+      <img src="${s.img}" alt="${s.name} 画风示意" loading="lazy" decoding="async" />
+      <span class="st-en">${s.en}</span>
+      <span class="st-label"><b>${s.name}</b><small>${s.note}</small></span>`;
     b.onclick = () => {
       ensureProject().styleId = s.id;
       $$('.style-card', host).forEach(x => x.classList.toggle('is-active', x.dataset.style === s.id));
       persistProject();
       scheduleRepaint();
+      if (state.step >= 2) toast(`已切到「${s.name}」，重跑出画即可换笔触`);
     };
     host.appendChild(b);
   });
@@ -344,6 +373,9 @@ function renderPanels() {
           <select data-field="shot" style="font-size:11.5px;padding:2px 18px 2px 6px;">
             ${['大远景', '远景', '全景', '中景', '中近景', '近景', '特写', '大特写'].map(s => `<option value="${s}"${panel.shot === s ? ' selected' : ''}>${s}</option>`).join('')}
           </select>
+          <select data-field="beat" title="情节分型：决定宫格匹配" style="font-size:11px;padding:2px 18px 2px 6px;">
+            ${BEATS.map(b => `<option value="${b.id}"${(panel.beat || 'emotion') === b.id ? ' selected' : ''}>${b.name}</option>`).join('')}
+          </select>
           <span class="tagchiplike imp">重要度 ${panel.importance}</span>
           <span class="tagchiplike">${panel.scene || '未标场景'}</span>
           <div class="panel-acts">
@@ -391,6 +423,12 @@ function bindPanelEvents() {
       row.querySelector('.idx i').textContent = panel.shot;
       persistProject(); scheduleRepaint();
     }
+    if (field === 'beat') {
+      panel.beat = e.target.value;
+      p.pages = autoLayout(p.panels, { format: p.format });
+      persistProject(); scheduleRepaint();
+      if (state.step === 4) renderPagesEditor();
+    }
     if (field === 'dlgtype' && panel.dialogue[di]) {
       panel.dialogue[di].type = e.target.value; persistProject(); scheduleRepaint();
     }
@@ -414,6 +452,7 @@ function bindPanelEvents() {
       renderPanels(); persistProject(); scheduleRepaint();
     }
     if (act === 'del') {
+      delImage(panel.id);
       p.panels = p.panels.filter(x => x.id !== panel.id);
       p.panels.forEach((x, k) => x.index = k + 1);
       p.pages = autoLayout(p.panels, { format: p.format });
@@ -447,7 +486,15 @@ function findCellOf(panelId) {
   return null;
 }
 
-function buildImagePrompt(panel) {
+const BEAT_DIRECTION = {
+  dialogue: '两人（或一人一景）对谈的瞬间，视线交汇，脸部表情是重点，背景适度虚化',
+  action: '动作的爆发瞬间，肢体张力夸张，衣摆头发有动态，画面有速度感与冲击力',
+  scene: '空镜或环境优先，强化空间纵深与氛围，人物可小比例出现在画面里',
+  emotion: '情绪特写，眼神与微表情是核心，光线打在脸上，背景简化',
+  turn: '剧情反转的一刻，构图要有戏剧张力，强对比光影，大面积明暗分割',
+};
+
+function buildImagePrompt(panel, aspect = 1) {
   const p = state.project;
   const style = styleOf(p.styleId);
   const speakers = new Set((panel.dialogue || []).map(d => d.speaker));
@@ -456,11 +503,18 @@ function buildImagePrompt(panel) {
   const cast = [...focus, ...rest].slice(0, 3)
     .map(c => `${c.name}${c.identity ? `（${c.identity}）` : ''}：${c.appearance || '外观按剧情常规处理'}`);
 
+  const shape = aspect > 1.35 ? '横长画幅，左右留出环境' : aspect < 0.72 ? '竖长画幅，上下留出空间' : '近方形画幅，主体居中偏上';
+  const beat = BEAT_DIRECTION[panel.beat] || BEAT_DIRECTION.emotion;
+
   return [
     style.prefix,
-    `${panel.shot || '中景'}。${panel.scene ? panel.scene + '。' : ''}${panel.action || ''}`,
-    cast.length ? `人物设定，必须与描述严格一致：${cast.join('；')}` : '',
-    '单幅完整画面，构图饱满，人物结构准确，光影统一；画面内不要出现任何文字、对白气泡、边框或分格线；画面下方留一点空白给后期气泡',
+    `【镜头】${panel.shot || '中景'}，单幅完整画面，${shape}`,
+    panel.scene ? `【场景】${panel.scene}` : '',
+    panel.action ? `【画面】${panel.action}` : '',
+    `【表演】${beat}`,
+    cast.length ? `【人物设定，必须与描述严格一致】${cast.join('；')}` : '',
+    '【构图】主体清晰，前中后景分层，光影方向统一，画面有电影分镜的呼吸感；下方或角落留一点干净区域，方便后期放气泡',
+    '【禁止】画面内任何文字、对白气泡、边框、分格线、水印、签名',
   ].filter(Boolean).join('\n');
 }
 
@@ -485,15 +539,28 @@ async function generateOne(panelId, manual = false) {
       const aspect = spot ? cellAspect(spot.cell, spot.page.ratio) : 1;
       const size = pickSize(aspect, cfg.sizeMode);
       const style = styleOf(p.styleId);
+      // 参考图：用上一格 / 指定 URL 锁定人物与画风（接口不支持时自动退回纯文生图）
+      let ref = '';
+      if (cfg.refMode === 'url' && cfg.refUrl) ref = cfg.refUrl.trim();
+      if (cfg.refMode === 'prev') {
+        const prev = [...p.panels].reverse().find(x => x.index < panel.index && (x.remoteUrl || x.refUrl));
+        ref = prev?.remoteUrl || prev?.refUrl || '';
+      }
       const res = await genImage(cfg, {
-        prompt: buildImagePrompt(panel),
+        prompt: buildImagePrompt(panel, aspect),
         negative: style.negative,
         size,
         signal: state.abort?.signal,
+        image: ref,
       });
-      const dataUrl = await imageToDataURL(res.b64 || res.url, { proxy: cfg.proxy });
-      if (!dataUrl || dataUrl.length < 100) throw new Error('图片数据异常');
+      let dataUrl = res.b64 || '';
+      if (!dataUrl) dataUrl = await imageToDataURL(res.url, { proxy: cfg.proxy });
+      if (!dataUrl || dataUrl.length < 100) throw new Error('图片数据异常（可能是图床禁止跨域，换 base64 返回的模型）');
+      dataUrl = await shrinkDataURL(dataUrl);
       panel.img = dataUrl;
+      panel.remoteUrl = res.url || '';
+      panel.hasImg = true;
+      await putImage(panel.id, dataUrl);
     }
     panel.status = 'done';
     panel.error = '';
@@ -562,8 +629,9 @@ function updateThumb(panel) {
   const el = state.thumbs.get(panel.id);
   if (!el) return;
   el.className = 'thumb ' + panel.status;
+  el.dataset.open = panel.img ? panel.id : '';
   el.innerHTML = `<span class="n">${panel.index}</span>` +
-    (panel.img ? `<img src="${panel.img}" alt="" /><button class="re" data-regen="${panel.id}">重画</button>` : '') +
+    (panel.img ? `<img src="${panel.img}" alt="第${panel.index}格" /><button class="re" data-regen="${panel.id}">重画</button>` : '') +
     (panel.status === 'fail' ? `<button class="re" data-regen="${panel.id}">重试</button>` : '');
 }
 
@@ -580,6 +648,144 @@ function updateThumbs() {
     state.thumbs.set(panel.id, d);
     updateThumb(panel);
   });
+  refreshLibBadge();
+  if (!$('#library').hidden) renderLibrary();
+}
+
+
+/* ---------------- 资产库 ---------------- */
+
+const STATUS_TEXT = { idle: '待画', running: '画着…', fail: '失败' };
+
+function dataUrlToU8(dataUrl) {
+  const base64 = String(dataUrl).split(',')[1] || '';
+  const bin = atob(base64);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+}
+
+function refreshLibBadge() {
+  const n = (state.project?.panels || []).filter(x => x.img).length;
+  const el = $('#libBadge');
+  if (el) el.textContent = n;
+}
+
+function libStats() {
+  const p = state.project;
+  const list = p?.panels || [];
+  return {
+    total: list.length,
+    done: list.filter(x => x.img).length,
+    fail: list.filter(x => x.status === 'fail').length,
+    pages: p?.pages?.length || 0,
+  };
+}
+
+function renderLibrary() {
+  const p = state.project;
+  const host = $('#libGrid');
+  const empty = $('#libEmpty');
+  if (!host) return;
+  const list = (p?.panels || []).slice().sort((a, b) => a.index - b.index);
+  const st = libStats();
+
+  $('#libStats').innerHTML = `
+    <div><b>${st.done}</b><span>已出画</span></div>
+    <div><b>${st.total}</b><span>总分镜</span></div>
+    <div><b>${st.pages}</b><span>成页</span></div>
+    <div><b>${st.fail}</b><span>失败</span></div>`;
+
+  const filter = state.libFilter;
+  const shown = list.filter(x => {
+    if (filter === 'done') return !!x.img;
+    if (filter === 'fail') return x.status === 'fail';
+    if (filter === 'idle') return !x.img && x.status !== 'fail';
+    return true;
+  });
+
+  host.innerHTML = '';
+  empty.hidden = !!list.length;
+  empty.innerHTML = `<p>资产库还是空的。<br />先去第 3 步把画面跑出来。</p>`;
+
+  shown.forEach((panel, i) => {
+    const d = document.createElement('div');
+    d.className = 'lib-item';
+    d.dataset.lib = panel.id;
+    d.style.animationDelay = Math.min(i * 26, 420) + 'ms';
+    if (panel.img) {
+      d.innerHTML = `<img src="${panel.img}" alt="第${panel.index}格" loading="lazy" />
+        <div class="lib-cap"><span><b>#${panel.index}</b> ${esc(panel.shot || '')}</span><em>${esc((panel.beat && (BEATS.find(b => b.id === panel.beat)?.name || '')) || '')}</em></div>`;
+    } else {
+      d.innerHTML = `<div class="lib-ph"><b>#${panel.index}</b><span>${STATUS_TEXT[panel.status] || '待画'}</span></div>`;
+      d.classList.add('is-ph');
+    }
+    host.appendChild(d);
+  });
+}
+
+function openLibrary() {
+  $('#library').hidden = false;
+  state.libFilter = 'all';
+  $$('#libFilter .seg-btn').forEach(b => b.classList.toggle('is-active', b.dataset.filter === 'all'));
+  renderLibrary();
+}
+function closeLibrary() { $('#library').hidden = true; }
+
+function openLightbox(panelId) {
+  const p = state.project;
+  const panel = p?.panels.find(x => x.id === panelId);
+  if (!panel) return;
+  state.libItem = panelId;
+  const img = $('#lbImg');
+  if (panel.img) { img.src = panel.img; img.style.display = 'block'; }
+  else { img.removeAttribute('src'); img.style.display = 'none'; }
+  $('#lbTitle').textContent = `第 ${panel.index} 格 · ${panel.shot || '中景'}`;
+  const beat = BEATS.find(b => b.id === panel.beat)?.name || '未标注';
+  const lines = [
+    `情节分型：${beat}　重要度：${panel.importance || 3}`,
+    panel.scene ? `场景：${panel.scene}` : '',
+    panel.action ? `画面：${panel.action}` : '',
+    (panel.dialogue || []).length ? `台词：${panel.dialogue.map(d => `${d.speaker}「${d.text}」`).join(' / ')}` : '',
+    panel.error ? `上次失败：${panel.error.slice(0, 80)}` : '',
+  ].filter(Boolean);
+  $('#lbMeta').textContent = lines.join('\n');
+  $('#lightbox').hidden = false;
+}
+function closeLightbox() { $('#lightbox').hidden = true; state.libItem = null; }
+
+async function downloadPanelImage(panelId) {
+  const p = state.project;
+  const panel = p?.panels.find(x => x.id === panelId);
+  if (!panel?.img) { toast('这一格还没画', 'err'); return; }
+  try {
+    const blob = await (await fetch(panel.img)).blob();
+    download(blob, `${safeName(p.title)}_第${String(panel.index).padStart(2, '0')}格.png`);
+  } catch { toast('下载失败，试试右键保存', 'err'); }
+}
+
+async function exportLibraryZip() {
+  const p = state.project;
+  const list = (p?.panels || []).filter(x => x.img);
+  if (!list.length) { toast('还没有出过的画', 'err'); return; }
+  const btn = $('#btnLibZip');
+  const old = btn.innerHTML;
+  btn.disabled = true;
+  try {
+    const files = [];
+    for (let i = 0; i < list.length; i++) {
+      btn.innerHTML = `<span class="spin"></span> ${i + 1}/${list.length}`;
+      files.push({ name: `${safeName(p.title)}_原图/第${String(list[i].index).padStart(2, '0')}格.png`, data: dataUrlToU8(list[i].img) });
+    }
+    const csv = new Blob([sheetToCSV(p)], { type: 'text/csv;charset=utf-8' });
+    files.push({ name: `${safeName(p.title)}_原图/分镜表.csv`, data: new Uint8Array(await csv.arrayBuffer()) });
+    download(makeZip(files), `${safeName(p.title)}_资产库原图.zip`);
+    toast(`导出了 ${list.length} 张原图`, 'ok');
+  } catch (e) {
+    toast('导出失败：' + e.message, 'err');
+  } finally {
+    btn.disabled = false; btn.innerHTML = old;
+  }
 }
 
 /* ---------------- 页编辑器 ---------------- */
@@ -669,7 +875,7 @@ async function exportZip() {
     files.push({ name: `${safeName(p.title)}/工程.json`, data: await blobToU8(projBlob) });
 
     const zip = makeZip(files);
-    download(zip, `${safeName(p.title)}_画格工坊.zip`);
+    download(zip, `${safeName(p.title)}_白日梦漫想.zip`);
     toast('整本打包完成', 'ok');
   } catch (e) {
     toast('打包失败：' + e.message, 'err');
@@ -691,6 +897,10 @@ function openSettings() {
   $('#selConcurrency').value = String(c.concurrency || 2);
   $('#chkDemo').checked = !!c.demo;
   $('#chkProxy').checked = !!c.proxy;
+  $('#chkMotion').checked = c.motion !== false;
+  $('#selRefMode').value = c.refMode || 'off';
+  $('#inpRefUrl').value = c.refUrl || '';
+  $('#refUrlField').hidden = (c.refMode || 'off') !== 'url';
   $$('.chip[data-preset]').forEach(x => x.classList.toggle('is-active', x.dataset.preset === (c.preset || 'bairimeng')));
   $('#modalSettings').hidden = false;
 }
@@ -705,8 +915,12 @@ function saveSettings() {
   c.concurrency = Number($('#selConcurrency').value);
   c.demo = $('#chkDemo').checked;
   c.proxy = $('#chkProxy').checked;
+  c.motion = $('#chkMotion').checked;
+  c.refMode = $('#selRefMode').value;
+  c.refUrl = $('#inpRefUrl').value.trim();
   c.preset = $('.chip.is-active[data-preset]')?.dataset.preset || 'custom';
   LS.set(STORAGE.cfg, c);
+  setMotion(c.motion !== false);
   $('#inpBase').value = c.base;
   $('#modalSettings').hidden = true;
   toast('已保存到本机', 'ok');
@@ -857,7 +1071,9 @@ function bindEvents() {
   $$('.chip[data-preset]').forEach(chip => chip.onclick = () => {
     $$('.chip[data-preset]').forEach(x => x.classList.toggle('is-active', x === chip));
     const v = PRESETS[chip.dataset.preset];
-    if (v) $('#inpBase').value = v;
+    if (v?.base) $('#inpBase').value = v.base;
+    if (v?.text) $('#inpTextModel').value = v.text;
+    if (v?.image) $('#inpImageModel').value = v.image;
     if (chip.dataset.preset === 'custom') $('#inpBase').focus();
   });
 
@@ -869,6 +1085,28 @@ function bindEvents() {
     state.cfg.key = '';
     LS.set(STORAGE.cfg, state.cfg);
     toast('已清空密钥');
+  };
+
+  $('#btnClearProject').onclick = async () => {
+    if (!confirm('清空当前作品？分镜、成页和已出画的原图都会删掉，不可恢复。')) return;
+    const ids = (state.project?.panels || []).map(x => x.id);
+    for (const id of ids) await delImage(id);
+    LS.del(STORAGE.project);
+    state.project = null;
+    state.imgCache.clear();
+    state.thumbs.clear();
+    $('#inpText').value = '';
+    $('#inpTitle').value = '';
+    $('#panels').innerHTML = '';
+    $('#thumbs').innerHTML = '';
+    $('#pagesEditor').innerHTML = '';
+    $('#pagesHost').innerHTML = '';
+    $('#emptyPaper').style.display = 'flex';
+    refreshLibBadge();
+    closeLibrary();
+    setStep(1);
+    updateTextMeta();
+    toast('已清空，可以开新故事了', 'ok');
   };
 
   $('#btnSplit').onclick = () => doSplit(false);
@@ -925,7 +1163,9 @@ function bindEvents() {
   };
   $('#thumbs').onclick = (e) => {
     const b = e.target.closest('[data-regen]');
-    if (b) generateOne(b.dataset.regen, true);
+    if (b) { generateOne(b.dataset.regen, true); return; }
+    const t = e.target.closest('.thumb');
+    if (t?.dataset.open) openLightbox(t.dataset.open);
   };
 
   $('#rngBubble').oninput = scheduleRepaint;
@@ -959,12 +1199,45 @@ function bindEvents() {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); doSplit(false); }
     if (e.key === 'Escape') {
       $('#modalSettings').hidden = true;
+      if (!$('#lightbox').hidden) closeLightbox();
+      if (!$('#library').hidden) closeLibrary();
       if (!$('#reader').hidden) { $('#reader').hidden = true; $('#readerBody').innerHTML = ''; }
     }
   });
 
+
+  /* 资产库 */
+  $('#btnLibrary').onclick = openLibrary;
+  $('#btnGoLibrary').onclick = openLibrary;
+  $('#btnLibClose').onclick = closeLibrary;
+  $('#btnLibZip').onclick = exportLibraryZip;
+  $('#libFilter').onclick = (e) => {
+    const b = e.target.closest('[data-filter]');
+    if (!b) return;
+    state.libFilter = b.dataset.filter;
+    $$('#libFilter .seg-btn').forEach(x => x.classList.toggle('is-active', x === b));
+    renderLibrary();
+  };
+  $('#libGrid').onclick = (e) => {
+    const it = e.target.closest('[data-lib]');
+    if (it) openLightbox(it.dataset.lib);
+  };
+  $('#library').addEventListener('click', (e) => {
+    if (e.target.id === 'library') closeLibrary();
+  });
+
+  /* 大图 */
+  $('#lbClose').onclick = closeLightbox;
+  $$('#lightbox [data-lb-close]').forEach(el => el.onclick = closeLightbox);
+  $('#lbDownload').onclick = () => state.libItem && downloadPanelImage(state.libItem);
+  $('#lbRegen').onclick = () => {
+    const id = state.libItem;
+    closeLightbox();
+    if (id) { setStep(3); generateOne(id, true); }
+  };
+
   bindPanelEvents();
-  window.addEventListener('resize', () => scheduleRepaint());
+  window.addEventListener('resize', () => { scheduleRepaint(); moveStepInk($('#steps'), state.step - 1); });
 }
 
 /* ---------------- 初始化 ---------------- */
@@ -986,11 +1259,33 @@ function restore() {
   scheduleRepaint();
 }
 
+async function hydrateImages() {
+  const p = state.project;
+  if (!p?.panels?.length) return;
+  let hit = 0;
+  for (const x of p.panels) {
+    if (x.img || !x.hasImg) continue;
+    const d = await getImage(x.id);
+    if (d) { x.img = d; hit++; }
+  }
+  if (hit) {
+    updateThumbs();
+    scheduleRepaint();
+    refreshLibBadge();
+  }
+}
+
 function init() {
   bindEvents();
   restore();
+  initFx();
+  setMotion(state.cfg.motion !== false);
+  moveStepInk($('#steps'), 0);
+  requestAnimationFrame(() => moveStepInk($('#steps'), 0));
+  if (state.cfg.refMode === 'url') $('#refUrlField').hidden = false;
+  hydrateImages();
   if (!state.cfg.key && !state.cfg.demo) {
-    setTimeout(() => toast('先在「⚙ 接口」里填密钥；现在也可以直接用演示模式跑通流程'), 700);
+    setTimeout(() => toast('先在「⚙ 接口」里填密钥；现在也可以直接用演示模式跑通流程'), 900);
   }
 }
 

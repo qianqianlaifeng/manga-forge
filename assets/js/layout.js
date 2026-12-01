@@ -25,11 +25,11 @@ export const TEMPLATES = [
   T('s5b', '双人开场压底', [[0, 0, .5, .26], [.5, 0, .5, .26], [0, .26, .5, .34], [.5, .26, .5, .34], [0, .6, 1, .4]], { tags: ['收尾'] }),
   T('s6g', '三行两列', [[0, 0, .5, .334], [.5, 0, .5, .334], [0, .334, .5, .333], [.5, .334, .5, .333], [0, .667, .5, .333], [.5, .667, .5, .333]], { tags: ['对话密集', '均匀'] }),
   T('s6m', '六格交叠', [[0, 0, 1, .36], [0, .36, .5, .22], [.5, .36, .5, .22], [0, .58, .5, .22], [.5, .58, .5, .22], [0, .8, 1, .2]], { tags: ['叙事'] }),
-  T('s7m', '七格细切', [[0, 0, 1, .2], [0, .2, .5, .2], [.5, .2, .5, .2], [0, .4, .5, .2], [.5, .4, .5, .2], [0, .6, .5, .2], [.5, .6, .5, .2], [0, .8, 1, .2]] , { tags: ['超密'] }),
+  T('s7m', '八格错落', [[0, 0, 1, .2], [0, .2, .5, .2], [.5, .2, .5, .2], [0, .4, .5, .2], [.5, .4, .5, .2], [0, .6, .5, .2], [.5, .6, .5, .2], [0, .8, 1, .2]] , { tags: ['超密'] }),
   T('s8g', '四行两列', [[0, 0, .5, .25], [.5, 0, .5, .25], [0, .25, .5, .25], [.5, .25, .5, .25], [0, .5, .5, .25], [.5, .5, .5, .25], [0, .75, .5, .25], [.5, .75, .5, .25]], { tags: ['超密'] }),
 ];
 
-/* 修正 s7m 格数（上面写了 8 个，改为真·七格） */
+/* s7m：一大 + 三行双格 + 收尾通栏，共 8 格 */
 TEMPLATES.find(t => t.id === 's7m').cells = [
   { x: 0, y: 0, w: 1, h: .22 },
   { x: 0, y: .22, w: .5, h: .22 }, { x: .5, y: .22, w: .5, h: .22 },
@@ -37,7 +37,7 @@ TEMPLATES.find(t => t.id === 's7m').cells = [
   { x: 0, y: .66, w: .5, h: .17 }, { x: .5, y: .66, w: .5, h: .17 },
   { x: 0, y: .83, w: 1, h: .17 },
 ];
-TEMPLATES.find(t => t.id === 's7m').name = '七格细切';
+TEMPLATES.find(t => t.id === 's7m').name = '八格错落';
 
 export const byId = (id) => TEMPLATES.find(t => t.id === id);
 
@@ -52,7 +52,32 @@ export function panelWeight(p) {
   const dlgChars = (p.dialogue || []).reduce((s, d) => s + (d.text || '').length, 0);
   const imp = Number(p.importance) || 3;
   const shotBoost = /大远景|特写|大特写/.test(p.shot || '') ? 0.5 : 0;
-  return imp * 2.2 + Math.min(dlgChars / 16, 3.4) + shotBoost;
+  // 情节权重：反转/爆发要吃面积，交代性空镜可以小
+  const beatBoost = { turn: 4.2, action: 2.2, emotion: .6, dialogue: 0, scene: -.8 }[p.beat] ?? 0;
+  return Math.max(1, imp * 2.2 + Math.min(dlgChars / 16, 3.4) + shotBoost + beatBoost);
+}
+
+/**
+ * 情节 → 版式偏好
+ * 对话连打要平均切分好放气泡；转折/爆发要大格；空镜要宽幅；情绪要留白。
+ */
+function beatCost(group, t) {
+  const beats = group.map(p => p.beat || '');
+  const has = (b) => beats.includes(b);
+  const areas = t.cells.map(c => c.w * c.h);
+  const maxA = Math.max(...areas);
+  const minA = Math.min(...areas);
+  const even = 1 - (maxA - minA);                 // 1 = 每格一样大
+  const wide = Math.max(...t.cells.map(c => c.w / c.h));
+  let c = 0;
+
+  if (has('turn')) c += (1 - even) * -9 + (maxA >= .55 ? -6 : 1.5);
+  if (has('action')) c += wide > 2.0 ? -3.4 : 1.2;
+  if (has('dialogue') && !has('turn')) c += (1 - even) * 5.5 + (beats.length >= 4 ? -1.5 : 0);
+  if (beats.length && beats.every(b => b === 'scene')) c += wide > 2.6 ? -5 : 2.4;
+  if (has('emotion')) c += maxA > .4 ? -2 : (maxA < .22 ? 1.6 : 0);
+  if (beats.length >= 6) c += 1.2;
+  return c;
 }
 
 /* ---------------- 条漫动态版式 ---------------- */
@@ -132,6 +157,8 @@ export function autoLayout(panels, { format = 'page', densityBias = 3 } = {}) {
           else cost += 28;
         }
         if (k >= 6) cost += 6;
+
+        cost += beatCost(group, t);
 
         if (cost < best) { best = cost; bestT = t; }
       }

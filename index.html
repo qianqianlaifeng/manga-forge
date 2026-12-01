@@ -3,9 +3,10 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<title>画格工坊 MANGA FORGE · 小说一键转漫画</title>
-<meta name="description" content="粘贴小说或剧本，AI 自动拆分镜、定宫格、出画，一键生成漫画页。支持任意 OpenAI 兼容接口与自定义模型密钥。" />
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23f6f0e2'/%3E%3Cpath d='M12 14h18v36H12zM34 14h18v16H34zM34 34h18v16H34z' fill='none' stroke='%23241f1a' stroke-width='3.4'/%3E%3C/svg%3E" />
+<title>白日梦漫想 · 小说剧本一键转漫画</title>
+<meta name="description" content="把小说或剧本丢进来，自动拆分镜、按情节匹配宫格、逐格出画、排版成页，并随时打开资产库查看已生成的原图。支持任意 OpenAI 兼容接口与自定义模型密钥，密钥只存在本机。" />
+<meta name="theme-color" content="#0b0d14" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0d14'/%3E%3Cg fill='none' stroke='%23f4ecd8' stroke-width='2.6'%3E%3Crect x='9' y='9' width='21' height='19' rx='3'/%3E%3Crect x='34' y='9' width='21' height='13' rx='3'/%3E%3Crect x='34' y='26' width='21' height='12' rx='3'/%3E%3Crect x='9' y='32' width='46' height='23' rx='3'/%3E%3C/g%3E%3Ccircle cx='19.5' cy='18.5' r='5.4' fill='%23f2c14e'/%3E%3C/svg%3E" />
 <link rel="stylesheet" href="assets/css/style.css" />
 </head>
 <body>
@@ -24,22 +25,50 @@
   </defs>
 </svg>
 
+<!-- 夜空：粒子 + 极光 + 颗粒 -->
+<canvas class="fx-canvas" id="fxCanvas" aria-hidden="true"></canvas>
+<div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
 <div class="grain" aria-hidden="true"></div>
+<div class="ink-cursor" id="inkCursor" aria-hidden="true"><span></span></div>
+
+<!-- 开机动画 -->
+<div class="boot" id="boot" aria-hidden="true">
+  <div class="boot-mark">
+    <svg viewBox="0 0 64 64">
+      <rect x="6" y="6" width="52" height="52" rx="13" class="b-frame" />
+      <rect x="12" y="12" width="24" height="22" rx="3" class="b-frame" />
+      <rect x="40" y="12" width="12" height="10" rx="2" class="b-frame" />
+      <rect x="40" y="26" width="12" height="8" rx="2" class="b-frame" />
+      <rect x="12" y="38" width="40" height="14" rx="3" class="b-frame" />
+      <circle cx="24" cy="23" r="6.2" class="b-moon" />
+      <circle cx="46" cy="17" r="1.6" class="b-dot" />
+    </svg>
+  </div>
+  <p class="boot-title">白日梦漫想</p>
+  <p class="boot-sub">DAYDREAM&nbsp;COMIC</p>
+</div>
 
 <header class="topbar">
   <div class="brand">
-    <svg viewBox="0 0 64 64" class="brand-mark" aria-hidden="true">
-      <rect x="3" y="3" width="58" height="58" rx="12" fill="none" stroke="currentColor" stroke-width="2.4" />
-      <path d="M12 13h17v38H12zM33 13h19v17H33zM33 34h19v17H33z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" />
-      <path d="M16 45l9-9M17 24l8 8" stroke="currentColor" stroke-width="1.6" opacity=".6" />
-    </svg>
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 64 64">
+        <rect x="6" y="6" width="52" height="52" rx="13" class="mark-frame" />
+        <rect x="12" y="12" width="24" height="22" rx="3" class="mark-frame" />
+        <rect x="40" y="12" width="12" height="10" rx="2" class="mark-frame" />
+        <rect x="40" y="26" width="12" height="8" rx="2" class="mark-frame" />
+        <rect x="12" y="38" width="40" height="14" rx="3" class="mark-frame" />
+        <circle cx="24" cy="23" r="6.2" class="mark-moon" />
+        <circle cx="46" cy="17" r="1.5" class="mark-dot" />
+      </svg>
+    </span>
     <div class="brand-txt">
-      <h1>画格工坊<em>MANGA FORGE</em></h1>
-      <p>小说 / 剧本 → 分镜 → 宫格 → 成页</p>
+      <h1>白日梦漫想<em>DAYDREAM COMIC</em></h1>
+      <p>小说 / 剧本 → 自动拆分镜 → 匹配宫格 → 成页</p>
     </div>
   </div>
 
   <nav class="steps" id="steps">
+    <span class="steps-ink" id="stepsInk" aria-hidden="true"></span>
     <button class="step is-active" data-step="1"><i>1</i><span>导入文稿</span></button>
     <button class="step" data-step="2"><i>2</i><span>拆解分镜</span></button>
     <button class="step" data-step="3"><i>3</i><span>逐格出画</span></button>
@@ -47,6 +76,7 @@
   </nav>
 
   <div class="top-actions">
+    <button class="btn btn-ghost" id="btnLibrary" title="查看已生成的全部画面">◫ 资产库<span class="badge" id="libBadge">0</span></button>
     <button class="btn btn-ghost" id="btnReader" title="阅读模式">▤ 阅读</button>
     <button class="btn btn-ghost" id="btnSettings" title="接口与密钥设置">⚙ 接口</button>
   </div>
@@ -62,7 +92,8 @@
       <div class="view is-active" data-view="1">
         <div class="card card-sheet">
           <span class="tape tape-tl"></span>
-          <h2>① 把故事丢进来</h2>
+          <span class="tape tape-br"></span>
+          <h2><b>①</b> 把故事丢进来</h2>
           <p class="hint">粘贴小说、剧本、同人稿都行。建议 800~6000 字一段，一次做一章更稳。</p>
 
           <div class="title-row">
@@ -94,7 +125,7 @@
             </div>
           </div>
 
-          <h3 class="sec-title">画面风格</h3>
+          <h3 class="sec-title">画面风格<small>点图选风，出画时按这套笔触走</small></h3>
           <div class="style-grid" id="styleGrid"></div>
 
           <h3 class="sec-title">成页形态</h3>
@@ -133,8 +164,8 @@
       <div class="view" data-view="2">
         <div class="card">
           <span class="tape tape-tr"></span>
-          <h2>② 分镜表 &amp; 角色卡</h2>
-          <p class="hint">角色卡会影响每一格的画面，改动后点「按新设定出画」即可重跑。</p>
+          <h2><b>②</b> 分镜表 &amp; 角色卡</h2>
+          <p class="hint">角色卡会影响每一格的画面，改动后点「按新设定出画」即可重跑。每格都有「剧情分型」，宫格版式按它自动匹配。</p>
 
           <div class="chars" id="chars"></div>
 
@@ -153,8 +184,8 @@
       <div class="view" data-view="3">
         <div class="card">
           <span class="tape tape-tl"></span>
-          <h2>③ 逐格出画</h2>
-          <p class="hint">先跑一格看风格对不对，再整本跑。失败会自动重试，单格可重绘。</p>
+          <h2><b>③</b> 逐格出画</h2>
+          <p class="hint">先跑一格看风格对不对，再整本跑。失败会自动重试，单格可重绘；画好的都进资产库。</p>
 
           <div class="gen-bar">
             <div class="progress"><div class="progress-fill" id="genFill"></div></div>
@@ -165,6 +196,7 @@
             <button class="btn btn-primary" id="btnGenAll">▶ 全部出画</button>
             <button class="btn" id="btnGenFirst">试画第一格</button>
             <button class="btn btn-danger" id="btnGenStop">■ 停止</button>
+            <button class="btn btn-ghost" id="btnGoLibrary">◫ 打开资产库</button>
           </div>
 
           <div class="gen-note" id="genNote"></div>
@@ -176,7 +208,7 @@
       <div class="view" data-view="4">
         <div class="card">
           <span class="tape tape-tr"></span>
-          <h2>④ 排版成页</h2>
+          <h2><b>④</b> 排版成页</h2>
           <p class="hint">宫格、气泡、旁白框全自动排版。可逐页换版式，满意后导出。</p>
 
           <div class="cta-row">
@@ -221,11 +253,11 @@
     <div class="canvas-scroll" id="canvasScroll">
       <div class="paper-empty" id="emptyPaper">
         <svg viewBox="0 0 220 160" class="doodle">
-          <path d="M18 128c22-38 46-52 66-44 22 9 8 42 30 44 22 2 26-34 52-46" fill="none" stroke="#241f1a" stroke-width="2.4" stroke-linecap="round" />
-          <path d="M160 60l14-6-4 14" fill="none" stroke="#241f1a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
-          <rect x="30" y="18" width="46" height="34" rx="3" fill="none" stroke="#241f1a" stroke-width="2" opacity=".45" />
-          <rect x="84" y="18" width="46" height="34" rx="3" fill="none" stroke="#241f1a" stroke-width="2" opacity=".45" />
-          <rect x="138" y="18" width="46" height="34" rx="3" fill="none" stroke="#241f1a" stroke-width="2" opacity=".45" />
+          <path d="M18 128c22-38 46-52 66-44 22 9 8 42 30 44 22 2 26-34 52-46" fill="none" stroke="rgba(247,240,224,.55)" stroke-width="2.4" stroke-linecap="round" />
+          <path d="M160 60l14-6-4 14" fill="none" stroke="rgba(247,240,224,.55)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          <rect x="30" y="18" width="46" height="34" rx="3" fill="none" stroke="rgba(247,240,224,.55)" stroke-width="2" opacity=".45" />
+          <rect x="84" y="18" width="46" height="34" rx="3" fill="none" stroke="rgba(247,240,224,.55)" stroke-width="2" opacity=".45" />
+          <rect x="138" y="18" width="46" height="34" rx="3" fill="none" stroke="rgba(247,240,224,.55)" stroke-width="2" opacity=".45" />
         </svg>
         <p>左边把故事丢进来，<br />这里就会长出分镜和成页。</p>
       </div>
@@ -233,6 +265,48 @@
     </div>
   </aside>
 </main>
+
+<!-- ================= 资产库 ================= -->
+<div class="library" id="library" hidden>
+  <div class="lib-head">
+    <div class="lib-title">
+      <h2>资产库</h2>
+      <p>这一本里画过的每一格都在这，随时回看、单张下载、重绘或清掉。</p>
+    </div>
+    <div class="lib-stats" id="libStats"></div>
+    <div class="lib-actions">
+      <div class="seg seg-sm" id="libFilter">
+        <button class="seg-btn is-active" data-filter="all">全部</button>
+        <button class="seg-btn" data-filter="done">已出画</button>
+        <button class="seg-btn" data-filter="fail">失败</button>
+        <button class="seg-btn" data-filter="idle">待画</button>
+      </div>
+      <button class="btn btn-small" id="btnLibZip">⬇ 导出全部原图</button>
+      <button class="btn btn-small btn-ghost" id="btnLibClose">✕ 收起</button>
+    </div>
+  </div>
+  <div class="lib-grid" id="libGrid"></div>
+  <div class="lib-empty" id="libEmpty" hidden>
+    <p>资产库还是空的。<br />先去第 3 步把画面跑出来。</p>
+  </div>
+</div>
+
+<!-- 大图查看 -->
+<div class="lightbox" id="lightbox" hidden>
+  <div class="lb-mask" data-lb-close></div>
+  <div class="lb-box">
+    <div class="lb-stage"><img id="lbImg" alt="" /></div>
+    <div class="lb-info">
+      <h3 id="lbTitle">第 1 格</h3>
+      <p id="lbMeta"></p>
+      <div class="lb-acts">
+        <button class="btn btn-small" id="lbDownload">⬇ 下载原图</button>
+        <button class="btn btn-small" id="lbRegen">↻ 重绘这一格</button>
+        <button class="btn btn-small btn-ghost" id="lbClose">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <!-- ================= 设置弹窗 ================= -->
 <div class="modal" id="modalSettings" hidden>
@@ -244,7 +318,7 @@
     <p class="hint">浏览器直连 OpenAI 兼容接口，密钥只存在你本机 localStorage，不会经过任何服务器。</p>
 
     <div class="preset-row">
-      <button class="chip is-active" data-preset="bairimeng">Bairimeng 中转（默认）</button>
+      <button class="chip is-active" data-preset="bairimeng">商城中转（默认）</button>
       <button class="chip" data-preset="openai">OpenAI 官方</button>
       <button class="chip" data-preset="custom">自定义</button>
     </div>
@@ -277,7 +351,7 @@
       <input id="inpImageModel" type="text" spellcheck="false" list="modelList" placeholder="dola-seedream-5.0-flash-t2i / flux / qwen-image / nano-banana" />
     </label>
     <datalist id="modelList"></datalist>
-    <div class="model-hint" id="modelHint">Bairimeng 用 OpenAI 风格协议：出画走 <b>/v1/images/generations</b>，拆镜走 <b>/v1/chat/completions</b>。模型名以你账号「拉取模型列表」里的为准。</div>
+    <div class="model-hint" id="modelHint">用 OpenAI 风格协议：出画走 <b>/v1/images/generations</b>，拆镜走 <b>/v1/chat/completions</b>。模型名以你账号「拉取模型列表」里的为准。</div>
 
     <div class="cta-row">
       <label class="field">
@@ -299,6 +373,19 @@
       </label>
     </div>
 
+    <label class="field">
+      <span>参考图锁定（人物/画风连贯，需接口支持图生图）</span>
+      <select id="selRefMode">
+        <option value="off">关闭：每格独立生成</option>
+        <option value="prev">用上一格的图作参考，保持连贯</option>
+        <option value="url">用指定的公网图片作参考</option>
+      </select>
+    </label>
+    <label class="field" id="refUrlField" hidden>
+      <span>参考图 URL（必须是公网可直接访问的图片地址）</span>
+      <input id="inpRefUrl" type="text" spellcheck="false" placeholder="https://.../ref.jpg" />
+    </label>
+
     <label class="check-row">
       <input type="checkbox" id="chkDemo" />
       <span>演示模式：不调用接口，用本地占位线稿跑通流程（省额度，先看效果）</span>
@@ -307,9 +394,14 @@
       <input type="checkbox" id="chkProxy" />
       <span>图片代理：出图链接跨域存不了时，经 images.weserv.nl 中转（保证能导出）</span>
     </label>
+    <label class="check-row">
+      <input type="checkbox" id="chkMotion" checked />
+      <span>界面动效（雪粒子 / 视差 / 逐格显影，关掉更省电）</span>
+    </label>
 
     <div class="cta-row end">
       <button class="btn btn-ghost" id="btnClearKey">清空密钥</button>
+      <button class="btn btn-ghost" id="btnClearProject" title="清空当前作品与已出画的所有原图">清空本作品</button>
       <button class="btn btn-primary" id="btnSaveCfg">保存并关闭</button>
     </div>
   </div>
