@@ -976,9 +976,19 @@ function fillModels(models) {
   const dl = $('#modelList');
   dl.innerHTML = models.map(m => `<option value="${m}"></option>`).join('');
   const img = models.filter(m => IMAGE_MODEL_HINTS.test(m));
-  const txt = models.filter(m => TEXT_MODEL_HINTS.test(m) && !IMAGE_MODEL_HINTS.test(m));
-  if (!$('#inpImageModel').value && img.length) $('#inpImageModel').value = img[0];
-  if (!$('#inpTextModel').value && txt.length) $('#inpTextModel').value = txt[0];
+  let txt = models.filter(m => TEXT_MODEL_HINTS.test(m) && !IMAGE_MODEL_HINTS.test(m));
+  if (!txt.length) txt = models.filter(m => !IMAGE_MODEL_HINTS.test(m));
+  const ver = (m) => {
+    const hit = String(m).match(/(\d+(?:\.\d+)?)/g);
+    return hit ? Math.max(...hit.map(Number)) : 0;
+  };
+  const best = (list) => [...list].sort((a, b) => ver(b) - ver(a) || b.length - a.length)[0];
+  const curImg = $('#inpImageModel').value.trim();
+  const curTxt = $('#inpTextModel').value.trim();
+  let swapped = '';
+  if (img.length && (!curImg || !models.includes(curImg))) { $('#inpImageModel').value = best(img); swapped += `图像模型换成 ${best(img)}；`; }
+  if (txt.length && (!curTxt || !models.includes(curTxt))) { $('#inpTextModel').value = best(txt); swapped += `文本模型换成 ${best(txt)}；`; }
+  if (swapped) toast('这个账号里没有原来的模型，已自动改用：' + swapped.replace(/；$/, ''), 'ok');
   $('#modelHint').innerHTML =
     `识别到 <b>${txt.length}</b> 个文本模型、<b>${img.length}</b> 个图像模型。` +
     (img.length ? `图像可选：${img.slice(0, 6).join(' / ')}` : '没识别到图像模型，可手动填写。');

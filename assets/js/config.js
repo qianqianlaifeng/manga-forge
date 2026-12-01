@@ -199,7 +199,7 @@ export const PRESETS = {
   custom: { base: '', text: '', image: '' },
 };
 
-export const TEXT_MODEL_HINTS = /(gpt|claude|gemini|glm|qwen|deepseek|doubao|seed|moonshot|kimi|llama|mistral|grok|o1|o3|o4|ernie|hunyuan|spark|step|yi-|abab|internlm|baichuan)/i;
+export const TEXT_MODEL_HINTS = /(gpt|claude|gemini|glm|qwen|deepseek|doubao|seed|moonshot|kimi|llama|mistral|grok|o1|o3|o4|ernie|hunyuan|spark|step|yi-|abab|internlm|baichuan|agnes|chat|instruct|turbo|text)/i;
 export const IMAGE_MODEL_HINTS = /(image|img|dall|flux|mj|midjourney|banana|sd|stable|diffusion|kling|seedream|jimeng|wanx|hunyuan-image|kolors|gpt-image|imagen|recraft|ideogram)/i;
 
 export const LS = {
