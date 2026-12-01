@@ -331,10 +331,13 @@ function drawNarration(ctx, b, { ink = '#241f1a', inkW = 3, rng }) {
 function drawSfx(ctx, entry, cell, { ink = '#241f1a', inkW = 3, rng }) {
   const text = (entry.text || '').slice(0, 8);
   if (!text) return;
-  const size = Math.min(cell.w, cell.h) * 0.16;
-  const x = cell.x + cell.w * 0.72 + (rng() - .5) * cell.w * 0.08;
-  const y = cell.y + cell.h * 0.74 + (rng() - .5) * cell.h * 0.06;
+  const size = Math.min(cell.h * 0.16, (cell.w * 0.82) / Math.max(3, text.length));
+  const x = cell.x + cell.w * 0.7 + (rng() - .5) * cell.w * 0.06;
+  const y = cell.y + cell.h * 0.72 + (rng() - .5) * cell.h * 0.05;
   ctx.save();
+  ctx.beginPath();
+  ctx.rect(cell.x + 2, cell.y + 2, cell.w - 4, cell.h - 4);
+  ctx.clip();
   ctx.translate(x, y);
   ctx.rotate(-0.11 + rng() * 0.05);
   ctx.font = `900 ${size}px ${HAND_FONT}`;

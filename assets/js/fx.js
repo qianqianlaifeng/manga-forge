@@ -79,13 +79,17 @@ function startCanvas(canvas) {
 /* ---------------- 墨点光标 ---------------- */
 function inkCursor(el) {
   if (!el || matchMedia('(hover: none)').matches) return;
-  let tx = 0, ty = 0, cx = 0, cy = 0, on = false;
+  let tx = 0, ty = 0, cx = 0, cy = 0, on = false, idle = 0;
   window.addEventListener('pointermove', (e) => {
     tx = e.clientX; ty = e.clientY;
-    if (!on) { on = true; el.classList.add('is-on'); }
+    if (!on) { on = true; }
+    el.classList.add('is-on');
+    clearTimeout(idle);
+    idle = setTimeout(() => el.classList.remove('is-on'), 1400);
     el.classList.toggle('is-hot', !!e.target.closest('button, .style-card, .lib-item, .page-card, a, .thumb'));
   }, { passive: true });
   window.addEventListener('pointerleave', () => el.classList.remove('is-on'));
+  window.addEventListener('blur', () => el.classList.remove('is-on'));
   const loop = () => {
     cx += (tx - cx) * 0.18;
     cy += (ty - cy) * 0.18;

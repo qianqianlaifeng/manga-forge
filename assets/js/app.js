@@ -30,6 +30,7 @@ const state = {
   lastError: '',
   libFilter: 'all',
   libItem: null,
+  styleGroup: 'all',
 };
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -172,7 +173,7 @@ function repaint() {
     num.className = 'pnum';
     num.textContent = `第 ${i + 1} 页 · ${page.name || ''} · ${pagePanels.length} 格`;
     card.appendChild(num);
-    if (i === state.activePage) card.style.outline = '3px solid rgba(209,80,60,.55)';
+    if (i === state.activePage) { card.style.outline = '1px solid rgba(217,164,65,.75)'; card.style.outlineOffset = '6px'; }
     frag.appendChild(card);
   });
   host.innerHTML = '';
@@ -193,6 +194,13 @@ function setStep(n) {
   if (n >= 2) scheduleRepaint();
 }
 
+function updateKeyNotice() {
+  const el = $('#keyNotice');
+  if (!el) return;
+  const hasKey = !!(state.cfg?.key || '').trim() || !!state.cfg?.demo;
+  el.hidden = hasKey;
+}
+
 /* ---------------- 文稿 ---------------- */
 
 function updateTextMeta() {
@@ -205,24 +213,29 @@ function updateTextMeta() {
 function renderStyleGrid() {
   const host = $('#styleGrid');
   const cur = state.project?.styleId || 'manga_bw';
+  const group = state.styleGroup || 'all';
+  const list = STYLES.filter(s => group === 'all' || s.group === group);
   host.innerHTML = '';
-  STYLES.forEach((s, i) => {
+  list.forEach((s, i) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'style-card' + (s.id === cur ? ' is-active' : '');
     b.dataset.style = s.id;
-    b.style.animationDelay = (i * 55) + 'ms';
+    b.style.animationDelay = (i * 35) + 'ms';
     b.title = `${s.name} · ${s.note}`;
     b.innerHTML = `
-      <img src="${s.img}" alt="${s.name} 画风示意" loading="lazy" decoding="async" />
+      <img src="${s.img}" alt="${s.name} 画风示意" decoding="async" onload="this.classList.add('is-loaded')" />
       <span class="st-en">${s.en}</span>
       <span class="st-label"><b>${s.name}</b><small>${s.note}</small></span>`;
+    const img = b.querySelector('img');
+    if (img.complete && img.naturalWidth) img.classList.add('is-loaded');
     b.onclick = () => {
       ensureProject().styleId = s.id;
       $$('.style-card', host).forEach(x => x.classList.toggle('is-active', x.dataset.style === s.id));
       persistProject();
       scheduleRepaint();
-      if (state.step >= 2) toast(`已切到「${s.name}」，重跑出画即可换笔触`);
+      if (state.project?.panels?.length) toast(`已切到「${s.name}」，去第 3 步重跑出画就会换笔触`);
+      else toast(`画风：${s.name} · ${s.note}`);
     };
     host.appendChild(b);
   });
@@ -630,7 +643,9 @@ function updateThumb(panel) {
   if (!el) return;
   el.className = 'thumb ' + panel.status;
   el.dataset.open = panel.img ? panel.id : '';
-  el.innerHTML = `<span class="n">${panel.index}</span>` +
+  const stTxt = { done: '已出', running: '画着', fail: '失败', idle: '待画' }[panel.status] || '待画';
+  el.innerHTML = `<span class="tno">${panel.index}</span>` +
+    (panel.img ? '' : `<span class="tst">${stTxt}</span>`) +
     (panel.img ? `<img src="${panel.img}" alt="第${panel.index}格" /><button class="re" data-regen="${panel.id}">重画</button>` : '') +
     (panel.status === 'fail' ? `<button class="re" data-regen="${panel.id}">重试</button>` : '');
 }
@@ -649,7 +664,18 @@ function updateThumbs() {
     updateThumb(panel);
   });
   refreshLibBadge();
+  syncGenMeta();
   if (!$('#library').hidden) renderLibrary();
+}
+
+function syncGenMeta() {
+  const list = state.project?.panels || [];
+  if (!list.length || state.busy) return;
+  const done = list.filter(x => x.img).length;
+  const fail = list.filter(x => x.status === 'fail').length;
+  $('#genCount').textContent = `${done} / ${list.length}`;
+  $('#genStatus').textContent = fail ? `${fail} 格失败，可点缩略图重试` : done === list.length ? '全部画好，可以去排版了' : done ? '画了一部分，可继续' : '待开始';
+  $('#genFill').style.width = Math.round(done / list.length * 100) + '%';
 }
 
 
@@ -909,6 +935,7 @@ function saveSettings() {
   const c = state.cfg;
   c.base = normalizeBase($('#inpBase').value);
   c.key = $('#inpKey').value.trim();
+  updateKeyNotice();
   c.textModel = $('#inpTextModel').value.trim();
   c.imageModel = $('#inpImageModel').value.trim();
   c.sizeMode = $('#selSizeMode').value;
@@ -1066,6 +1093,23 @@ function bindEvents() {
   });
 
   $('#btnSettings').onclick = openSettings;
+  $('#btnGuide').onclick = () => { $('#guide').hidden = false; };
+  $$('#guide [data-guide-close]').forEach(el => el.onclick = () => { $('#guide').hidden = true; });
+  $('#btnNextTo3').onclick = () => setStep(3);
+  $('#btnNextTo4').onclick = () => setStep(4);
+  $('#btnEmptySample').onclick = () => {
+    $('#inpText').value = SAMPLE;
+    $('#inpTitle').value = $('#inpTitle').value || '雪夜叩门';
+    updateTextMeta();
+    toast('示例已填入，点「开始拆分镜」');
+  };
+  $('#styleGroups').onclick = (e) => {
+    const b = e.target.closest('[data-group]');
+    if (!b) return;
+    state.styleGroup = b.dataset.group;
+    $$('#styleGroups .chip').forEach(x => x.classList.toggle('is-active', x === b));
+    renderStyleGrid();
+  };
   $$('#modalSettings [data-close]').forEach(el => el.onclick = () => { $('#modalSettings').hidden = true; });
 
   $$('.chip[data-preset]').forEach(chip => chip.onclick = () => {
@@ -1180,7 +1224,8 @@ function bindEvents() {
     e.target.value = '';
   };
 
-  $('#btnReader').onclick = openReader;
+  const rbtn = $('#btnReader');
+  if (rbtn) rbtn.onclick = openReader;
   $('#btnReaderClose').onclick = () => { $('#reader').hidden = true; $('#readerBody').innerHTML = ''; };
 
   $('#zoomIn').onclick = () => { state.zoom = clamp(state.zoom + 0.12, 0.5, 1.6); $('#zoomVal').textContent = Math.round(state.zoom * 100) + '%'; scheduleRepaint(); };
@@ -1190,8 +1235,8 @@ function bindEvents() {
     const card = e.target.closest('.page-card');
     if (!card) return;
     state.activePage = Number(card.dataset.page);
-    $$('.page-card').forEach(c => c.style.outline = '');
-    card.style.outline = '3px solid rgba(209,80,60,.55)';
+    $$('.page-card').forEach(c => { c.style.outline = ''; c.style.outlineOffset = ''; });
+    card.style.outline = '1px solid rgba(217,164,65,.75)'; card.style.outlineOffset = '6px';
     if (state.step === 4) renderPagesEditor();
   });
 
@@ -1200,6 +1245,7 @@ function bindEvents() {
     if (e.key === 'Escape') {
       $('#modalSettings').hidden = true;
       if (!$('#lightbox').hidden) closeLightbox();
+      $('#guide').hidden = true;
       if (!$('#library').hidden) closeLibrary();
       if (!$('#reader').hidden) { $('#reader').hidden = true; $('#readerBody').innerHTML = ''; }
     }
@@ -1284,9 +1330,7 @@ function init() {
   requestAnimationFrame(() => moveStepInk($('#steps'), 0));
   if (state.cfg.refMode === 'url') $('#refUrlField').hidden = false;
   hydrateImages();
-  if (!state.cfg.key && !state.cfg.demo) {
-    setTimeout(() => toast('先在「⚙ 接口」里填密钥；现在也可以直接用演示模式跑通流程'), 900);
-  }
+  updateKeyNotice();
 }
 
 init();
